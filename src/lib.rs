@@ -851,11 +851,14 @@ impl SeMiTONE {
         Ok(())
     }
 
-    /// Probes the current branch with a set of assumptions.
+    /// Probes the current branch with `assumptions`.
     ///
-    /// Returns `Ok(true)` if the assumptions are consistent with the current branch,
-    /// `Ok(false)` if they are inconsistent, or `Err((backtrack_level, lemma))` if a conflict is found during propagation.
-    pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
+    /// Returns:
+    /// - `Ok(Some(implied))` if consistent, where `implied` lists all literals assigned
+    ///   above the entry decision level (i.e. consequences of `assumptions`),
+    /// - `Ok(None)` if inconsistent with the current branch,
+    /// - `Err((bt_level, lemma))` if a conflict forces backtracking below the entry level.
+    pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
         let init_level = self.decision_level();
         'probe_loop: loop {
             if let Err((bt_level, lemma)) = self.propagate() {
@@ -881,7 +884,7 @@ impl SeMiTONE {
                         if self.decision_level() > init_level {
                             self.cancel_until(init_level);
                         }
-                        return Ok(false);
+                        return Ok(None);
                     }
                     None => {
                         self.decide(lit);
@@ -890,11 +893,14 @@ impl SeMiTONE {
                 }
             }
 
-            if self.decision_level() > init_level {
-                self.cancel_until(init_level);
-            }
-            return Ok(true);
+            let implied = if self.decision_level() > init_level { self.cancel_until(init_level) } else { Vec::new() };
+            return Ok(Some(implied));
         }
+    }
+
+    /// Probes the current branch with a set of assumptions.
+    pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
+        self.probe_implied(assumptions).map(|opt| opt.is_some())
     }
 
     /// Returns the decision level at which the literal was assigned, if any.

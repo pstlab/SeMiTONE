@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "semitone"
-version = "0.0.40"
+version = "0.0.41"
 dependencies = [
  "criterion",
  "num-traits",
