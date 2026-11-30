@@ -6,7 +6,7 @@ use crate::{
 use rug::Assign;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fmt, mem,
     ops::{Index, IndexMut},
 };
@@ -40,8 +40,9 @@ pub(super) struct LraTheory {
     pub(super) lbs: Vec<(Option<Lit>, InfRational)>,         // Current lower bounds
     pub(super) ubs: Vec<(Option<Lit>, InfRational)>,         // Current upper bounds
     pub(super) lin_to_slack: FxHashMap<SparseRow, ArithVar>, // Mapping from linear constraints to their slack variable
-    pub(super) tableau: BTreeMap<ArithVar, SparseRow>,       // Tableau: basic variable -> linear expression over non-basic variables
+    pub(super) tableau: Vec<Option<SparseRow>>,              // Tableau: basic variable -> linear expression over non-basic variables
     pub(super) t_watches: Vec<FxHashSet<ArithVar>>,          // For each variable, the set of tableau rows containing it
+    violated: BTreeSet<ArithVar>,                            // Basic variables currently outside [lb, ub]
     bound_trail: Vec<BoundUpdate>,                           // Trail of bound updates for backtracking
     trail_lim: Vec<usize>,                                   // Trail limits
     rational_pool: Vec<rug::Rational>,                       // Pool of rational numbers for reuse
@@ -55,8 +56,9 @@ impl LraTheory {
             lbs: Vec::new(),
             ubs: Vec::new(),
             lin_to_slack: FxHashMap::default(),
-            tableau: BTreeMap::new(),
+            tableau: Vec::new(),
             t_watches: Vec::new(),
+            violated: BTreeSet::new(),
             bound_trail: Vec::new(),
             trail_lim: Vec::new(),
             rational_pool: Vec::new(),
@@ -82,6 +84,7 @@ impl LraTheory {
         self.lbs.push((None, InfRational::negative_inf()));
         self.ubs.push((None, InfRational::positive_inf()));
         self.t_watches.push(FxHashSet::default());
+        self.tableau.push(None);
         var
     }
 
@@ -117,7 +120,7 @@ impl LraTheory {
 
         self.reals[slack] = self.row_value(&vars);
 
-        self.tableau.insert(slack, vars.clone());
+        self.tableau[slack] = Some(vars.clone());
         for &var in vars.keys() {
             self.t_watches[var].insert(slack);
         }
@@ -152,8 +155,12 @@ impl LraTheory {
         self.bound_trail.push(BoundUpdate::LowerBound { lit: c_lit, var, val });
         self.lbs[var] = (lit, new_lb.clone());
 
-        if self.value(var) < &new_lb && !self.is_basic(var) {
-            self.update(var, new_lb);
+        if self.reals[var] < new_lb {
+            if !self.is_basic(var) {
+                self.update(var, new_lb);
+            } else {
+                self.violated.insert(var);
+            }
         }
         Ok(true)
     }
@@ -174,14 +181,19 @@ impl LraTheory {
         self.bound_trail.push(BoundUpdate::UpperBound { lit: c_lit, var, val });
         self.ubs[var] = (lit, new_ub.clone());
 
-        if self.value(var) > &new_ub && !self.is_basic(var) {
-            self.update(var, new_ub);
+        if self.reals[var] > new_ub {
+            if !self.is_basic(var) {
+                self.update(var, new_ub);
+            } else {
+                self.violated.insert(var);
+            }
         }
         Ok(true)
     }
 
+    #[inline]
     fn is_basic(&self, var: ArithVar) -> bool {
-        self.tableau.contains_key(&var)
+        self.tableau[var].is_some()
     }
 
     fn update(&mut self, var: ArithVar, new_value: InfRational) {
@@ -189,54 +201,66 @@ impl LraTheory {
         assert!(!self.is_basic(var), "cannot directly update a basic variable");
         assert!(&new_value >= self.lb(var) && &new_value <= self.ub(var), "new value must be within bounds");
 
-        let old_value = self.reals[var].clone();
-        let delta_var = &new_value - &old_value;
-
+        let delta_var = &new_value - &self.reals[var];
         if delta_var.is_zero() {
             return;
         }
 
-        let watched_rows: Vec<ArithVar> = self.t_watches[var].iter().copied().collect();
-        for row_var in watched_rows {
-            let coeff = self.tableau[&row_var].get(&var).expect("watched variable must occur in tableau row").clone();
-            let delta = &delta_var * &coeff;
-            self.reals[row_var] += delta;
+        for &row_var in &self.t_watches[var] {
+            let coeff = self.tableau[row_var].as_ref().expect("watched row must be basic").get(&var).expect("watched variable must occur in tableau row");
+            self.reals[row_var] += &delta_var * coeff;
+            if self.reals[row_var] < self.lbs[row_var].1 || self.reals[row_var] > self.ubs[row_var].1 {
+                self.violated.insert(row_var);
+            } else {
+                self.violated.remove(&row_var);
+            }
         }
 
         self.reals[var] = new_value;
     }
 
     pub fn check(&mut self) -> Result<(), Vec<Lit>> {
-        loop {
-            // Find a basic variable outside its bounds (is_below indicates a lower-bound violation)
-            let var = self.tableau.keys().find_map(|&var| {
-                let val = self.value(var);
-                if val < self.lb(var) {
-                    Some((var, self.lb(var).clone(), true))
-                } else if val > self.ub(var) {
-                    Some((var, self.ub(var).clone(), false))
-                } else {
-                    None
-                }
-            });
+        const SPARSE_PIVOT_LIMIT: usize = 20;
+        let mut pivots = 0usize;
 
-            let Some((leaving, target_val, is_below)) = var else {
-                return Ok(());
+        while let Some(&leaving) = self.violated.first() {
+            let val = &self.reals[leaving];
+            let (target_val, is_below) = if val < &self.lbs[leaving].1 {
+                (self.lbs[leaving].1.clone(), true)
+            } else if val > &self.ubs[leaving].1 {
+                (self.ubs[leaving].1.clone(), false)
+            } else {
+                self.violated.remove(&leaving);
+                continue;
             };
 
-            // Find a pivot variable based on the required direction
-            let entering = self.tableau[&leaving].iter().find_map(|(v, coeff)| {
-                let moves_up = is_below == coeff.is_positive();
-                let can_move = if moves_up { self.value(*v) < self.ub(*v) } else { self.value(*v) > self.lb(*v) };
-                can_move.then_some(v)
-            });
+            let row = self.tableau[leaving].as_ref().expect("violated variable must be basic");
+
+            // Prefer the sparsest eligible column to curb tableau fill-in; switch to pure
+            // Bland's rule after `SPARSE_PIVOT_LIMIT` pivots to guarantee anti-cycling.
+            let entering = if pivots < SPARSE_PIVOT_LIMIT {
+                row.iter()
+                    .filter_map(|(v, coeff)| {
+                        let moves_up = is_below == coeff.is_positive();
+                        let can_move = if moves_up { self.reals[*v] < self.ubs[*v].1 } else { self.reals[*v] > self.lbs[*v].1 };
+                        can_move.then_some((*v, self.t_watches[*v].len()))
+                    })
+                    .min_by_key(|&(v, deg)| (deg, v))
+                    .map(|(v, _)| v)
+            } else {
+                row.iter().find_map(|(v, coeff)| {
+                    let moves_up = is_below == coeff.is_positive();
+                    let can_move = if moves_up { self.reals[*v] < self.ubs[*v].1 } else { self.reals[*v] > self.lbs[*v].1 };
+                    can_move.then_some(*v)
+                })
+            };
 
             if let Some(entering) = entering {
-                self.pivot_and_update(*entering, leaving, target_val);
+                self.pivot_and_update(entering, leaving, target_val);
+                pivots += 1;
             } else {
-                // Build the conflict clause compactly
                 let mut conflict = Vec::new();
-                for (vr, coeff) in &self.tableau[&leaving] {
+                for (vr, coeff) in self.tableau[leaving].as_ref().unwrap() {
                     let guard = if is_below == coeff.is_positive() { self.ubs[*vr].0 } else { self.lbs[*vr].0 };
                     if let Some(l) = guard {
                         conflict.push(!l);
@@ -252,6 +276,7 @@ impl LraTheory {
                 return Err(conflict);
             }
         }
+        Ok(())
     }
 
     /// Minimizes the conflict by sorting and removing duplicates.
@@ -269,12 +294,11 @@ impl LraTheory {
         assert!(self.is_basic(leaving), "leaving variable must be basic");
         assert!(!self.is_basic(entering), "entering variable must be non-basic");
 
-        let leaving_row_vars: Vec<ArithVar> = self.tableau[&leaving].keys().copied().collect();
-        for var in leaving_row_vars {
+        let mut new_row = self.tableau[leaving].take().expect("leaving variable must have a tableau row");
+        for &var in new_row.keys() {
             self.t_watches[var].remove(&leaving);
         }
 
-        let mut new_row = self.tableau.remove(&leaving).expect("leaving variable must have a tableau row");
         let pivot_coeff = new_row.remove(&entering).expect("entering variable must occur in leaving row");
         assert!(!pivot_coeff.is_zero(), "pivot coefficient must be non-zero");
 
@@ -285,13 +309,12 @@ impl LraTheory {
 
         new_row.insert(leaving, pivot_coeff.recip());
 
-        let affected_rows: Vec<ArithVar> = mem::take(&mut self.t_watches[entering]).into_iter().collect();
-
+        let affected_rows = mem::take(&mut self.t_watches[entering]);
         for row_var in affected_rows {
             if row_var == leaving {
                 continue;
             }
-            let Some(row) = self.tableau.get_mut(&row_var) else {
+            let Some(row) = self.tableau[row_var].as_mut() else {
                 continue;
             };
             let Some(coeff_entering) = row.remove(&entering) else {
@@ -301,11 +324,11 @@ impl LraTheory {
             row.add_scaled(&new_row, &coeff_entering, &mut self.t_watches, row_var, &mut self.rational_pool);
         }
 
-        for v in new_row.keys().copied() {
+        for &v in new_row.keys() {
             self.t_watches[v].insert(entering);
         }
 
-        self.tableau.insert(entering, new_row);
+        self.tableau[entering] = Some(new_row);
     }
 
     /// Updates the values of the variables after a pivot operation.
@@ -316,30 +339,44 @@ impl LraTheory {
         assert!(!self.is_basic(entering), "entering variable must be non-basic");
         assert!(&new_value >= self.lb(leaving) && &new_value <= self.ub(leaving), "new value for leaving variable must be within bounds");
 
-        let pivot_coeff = self.tableau[&leaving].get(&entering).expect("entering variable must occur in leaving row").clone();
+        let pivot_coeff = self.tableau[leaving].as_ref().expect("leaving variable must be basic").get(&entering).expect("entering variable must occur in leaving row").clone();
         assert!(!pivot_coeff.is_zero(), "pivot coefficient must be non-zero");
 
-        let theta = (&new_value - self.value(leaving)) / &pivot_coeff;
+        let theta = (&new_value - &self.reals[leaving]) / &pivot_coeff;
 
         self.reals[leaving] = new_value;
-        self.reals[entering] += &theta;
+        self.violated.remove(&leaving);
 
-        let affected_rows: Vec<ArithVar> = self.t_watches[entering].iter().copied().collect();
-        for row_var in affected_rows {
-            if row_var == leaving {
-                continue;
+        if !theta.is_zero() {
+            self.reals[entering] += &theta;
+
+            for &row_var in &self.t_watches[entering] {
+                if row_var == leaving {
+                    continue;
+                }
+                let Some(row) = self.tableau[row_var].as_ref() else {
+                    continue;
+                };
+                let Some(coeff) = row.get(&entering) else {
+                    continue;
+                };
+
+                self.reals[row_var] += &theta * coeff;
+                if self.reals[row_var] < self.lbs[row_var].1 || self.reals[row_var] > self.ubs[row_var].1 {
+                    self.violated.insert(row_var);
+                } else {
+                    self.violated.remove(&row_var);
+                }
             }
-            let Some(row) = self.tableau.get(&row_var) else {
-                continue;
-            };
-            let Some(coeff) = row.get(&entering) else {
-                continue;
-            };
-
-            self.reals[row_var] += &theta * coeff;
         }
 
         self.pivot(entering, leaving);
+
+        if self.reals[entering] < self.lbs[entering].1 || self.reals[entering] > self.ubs[entering].1 {
+            self.violated.insert(entering);
+        } else {
+            self.violated.remove(&entering);
+        }
     }
 
     /// Checks if all integer variables have integer values.
@@ -354,12 +391,16 @@ impl LraTheory {
     }
 
     pub(super) fn new_gomory_cut(&self) -> Option<(SparseRow, rug::Rational, Vec<TheoryConstraint>)> {
-        for (b_var, row) in &self.tableau {
-            if !self.ints[*b_var] {
+        for (idx, row_opt) in self.tableau.iter().enumerate() {
+            let Some(row) = row_opt else {
+                continue;
+            };
+            let b_var = ArithVar(idx);
+            if !self.ints[b_var] {
                 continue;
             }
 
-            let val = self.value(*b_var);
+            let val = self.value(b_var);
             if !val.infinitesimal_part().is_zero() {
                 continue;
             }
@@ -479,6 +520,8 @@ impl LraTheory {
             }
         }
 
+        // Relaxing bounds only widens intervals, so only currently violated rows can clear.
+        self.violated.retain(|&v| self.tableau[v].is_some() && (self.reals[v] < self.lbs[v].1 || self.reals[v] > self.ubs[v].1));
         self.trail_lim.truncate(level);
     }
 
@@ -528,7 +571,7 @@ impl LraTheory {
 
             let watched_rows: Vec<ArithVar> = self.t_watches[entering_var].iter().copied().collect();
             for row_var in watched_rows {
-                let coeff = self.tableau[&row_var].get(&entering_var).expect("watched variable must occur in tableau row");
+                let coeff = self.tableau[row_var].as_ref().unwrap().get(&entering_var).expect("watched variable must occur in tableau row");
 
                 let moves_up = dir == coeff.is_positive();
                 let bound = if moves_up { self.ub(row_var) } else { self.lb(row_var) }.clone();
@@ -563,7 +606,7 @@ impl LraTheory {
                 (Some(leaving_var), Some(new_value)) => {
                     self.pivot_and_update(entering_var, leaving_var, new_value);
                     let coeff = obj_row.remove(&entering_var).expect("entering variable must occur in the objective row");
-                    let new_row = &self.tableau[&entering_var];
+                    let new_row = self.tableau[entering_var].as_ref().unwrap();
                     obj_row.add_scaled_untracked(new_row, &coeff);
                 }
                 (Some(_), None) => unreachable!(),
@@ -579,7 +622,7 @@ impl LraTheory {
                 return row;
             };
             let coeff = row.remove(&basic_var).expect("just found in row");
-            let basic_row = &self.tableau[&basic_var];
+            let basic_row = self.tableau[basic_var].as_ref().unwrap();
             for (v, c) in basic_row.iter() {
                 let mut delta = rug::Rational::from(0);
                 delta.assign(c * &coeff);
@@ -801,7 +844,7 @@ mod tests {
             row.insert(var, rug::Rational::from(coeff));
             theory.t_watches[var].insert(basic_var);
         }
-        theory.tableau.insert(basic_var, row);
+        theory.tableau[basic_var] = Some(row);
     }
 
     fn build_row(terms: &[(ArithVar, i32)]) -> SparseRow {
@@ -834,7 +877,7 @@ mod tests {
         assert!(lra.t_watches[x].contains(&y), "x should now be watched by y after pivoting");
         assert!(lra.t_watches[s].contains(&y), "s should now be watched by y after pivoting");
 
-        let row_y = lra.tableau.get(&y).expect("y must have a row in the tableau");
+        let row_y = lra.tableau[y].as_ref().expect("y must have a row in the tableau");
         assert_eq!(row_y.get(&x).unwrap(), &rug::Rational::from((2, 3)));
         assert_eq!(row_y.get(&s).unwrap(), &rug::Rational::from((-1, 3)));
     }
@@ -975,7 +1018,7 @@ mod tests {
 
         lra.pivot(x, s2);
 
-        let row_s1 = lra.tableau.get(&s1).expect("s1 should still be present in the tableau");
+        let row_s1 = lra.tableau[s1].as_ref().expect("s1 should still be present in the tableau");
 
         assert_eq!(row_s1.get(&s2), Some(&rug::Rational::from(2)));
         assert_eq!(row_s1.get(&y), Some(&rug::Rational::from(3)));
