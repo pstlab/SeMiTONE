@@ -117,7 +117,10 @@ impl SatSolver {
         while let Some(lit) = self.prop_q.pop_front() {
             let falsified = !lit;
             let falsified_index = falsified.index();
-            let watches = mem::take(&mut self.watches[falsified_index]);
+            let mut watches = mem::take(&mut self.watches[falsified_index]);
+            let mut keep = 0;
+            let mut conflict = None;
+
             for i in 0..watches.len() {
                 let clause_idx = watches[i];
                 // Keep the first watched literal as the other watcher and the second as the falsified one.
@@ -126,8 +129,10 @@ impl SatSolver {
                 }
 
                 // Check if clause is already satisfied
-                if self.lit_value(self.clauses[clause_idx].lits[0]) == Some(true) {
-                    self.watches[falsified_index].push(clause_idx);
+                let first = self.clauses[clause_idx].lits[0];
+                if self.lit_value(first) == Some(true) {
+                    watches[keep] = clause_idx;
+                    keep += 1;
                     continue;
                 }
 
@@ -148,15 +153,24 @@ impl SatSolver {
                 }
 
                 // If we reach here, the clause is either unit or unsatisfied
-                self.watches[falsified_index].push(clause_idx); // Re-add the clause to the watch list
-                if !self.enqueue(self.clauses[clause_idx].lits[0], Some(clause_idx)) {
-                    for c_i in watches.iter().skip(i + 1) {
-                        self.watches[falsified_index].push(*c_i);
-                    }
+                watches[keep] = clause_idx;
+                keep += 1;
+                if !self.enqueue(first, Some(clause_idx)) {
+                    let tail = watches.len() - (i + 1);
+                    watches.copy_within((i + 1).., keep);
+                    keep += tail;
                     self.prop_q.clear();
-                    let confl_lits = self.clauses[clause_idx].lits.clone();
-                    return Err(self.analyze_conflict(&confl_lits));
+                    conflict = Some(clause_idx);
+                    break;
                 }
+            }
+
+            watches.truncate(keep);
+            self.watches[falsified_index] = watches;
+
+            if let Some(clause_idx) = conflict {
+                let confl_lits = self.clauses[clause_idx].lits.clone();
+                return Err(self.analyze_conflict(&confl_lits));
             }
         }
         Ok(())
