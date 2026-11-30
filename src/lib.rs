@@ -679,15 +679,8 @@ impl SeMiTONE {
         }
     }
 
-    fn accumulate_var(&self, var: ArithVar, scale: &rug::Rational, vars: &mut SparseRow, temp: &mut rug::Rational) {
-        if let Some(basic_row) = self.lra_theory.tableau[var].as_ref() {
-            for (sub_var, sub_coeff) in basic_row.iter() {
-                temp.assign(sub_coeff * scale);
-                vars.add_coeff(*sub_var, temp);
-            }
-        } else {
-            vars.add_coeff(var, scale);
-        }
+    fn accumulate_var(&self, var: ArithVar, scale: &rug::Rational, vars: &mut SparseRow, _temp: &mut rug::Rational) {
+        vars.add_coeff(var, scale);
     }
 
     fn get_or_create_proxy(&mut self, constraint: TheoryConstraint) -> Lit {

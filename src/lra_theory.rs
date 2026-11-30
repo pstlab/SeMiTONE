@@ -39,6 +39,8 @@ pub(super) struct LraTheory {
     reals: Vec<InfRational>,                                 // Current assignments
     pub(super) lbs: Vec<(Option<Lit>, InfRational)>,         // Current lower bounds
     pub(super) ubs: Vec<(Option<Lit>, InfRational)>,         // Current upper bounds
+    slack_defs: Vec<Option<SparseRow>>,                      // Original definition over user vars (None for user vars)
+    slack_active: Vec<bool>,                                 // Whether a slack is currently in the tableau
     pub(super) lin_to_slack: FxHashMap<SparseRow, ArithVar>, // Mapping from linear constraints to their slack variable
     pub(super) tableau: Vec<Option<SparseRow>>,              // Tableau: basic variable -> linear expression over non-basic variables
     pub(super) t_watches: Vec<FxHashSet<ArithVar>>,          // For each variable, the set of tableau rows containing it
@@ -57,6 +59,8 @@ impl LraTheory {
             reals: Vec::new(),
             lbs: Vec::new(),
             ubs: Vec::new(),
+            slack_defs: Vec::new(),
+            slack_active: Vec::new(),
             lin_to_slack: FxHashMap::default(),
             tableau: Vec::new(),
             t_watches: Vec::new(),
@@ -87,6 +91,8 @@ impl LraTheory {
         self.reals.push(InfRational::zero());
         self.lbs.push((None, InfRational::negative_inf()));
         self.ubs.push((None, InfRational::positive_inf()));
+        self.slack_defs.push(None);
+        self.slack_active.push(false);
         self.t_watches.push(FxHashSet::default());
         self.tableau.push(None);
         var
@@ -115,22 +121,79 @@ impl LraTheory {
     }
 
     pub(super) fn get_or_create_slack(&mut self, vars: SparseRow) -> ArithVar {
-        if let Some(&slack) = self.lin_to_slack.get(&vars) {
+        // Express over original user variables (handles Gomory cuts referencing active slacks)
+        // so `lin_to_slack` and `slack_defs` stay basis-independent.
+        let orig_vars = if vars.iter().any(|(v, _)| self.slack_defs[*v].is_some()) {
+            let mut expanded = SparseRow::new();
+            let mut tmp = self.rational_pool.pop().unwrap_or_else(|| rug::Rational::from(0));
+            for (v, coeff) in vars.iter() {
+                if let Some(def) = self.slack_defs[*v].as_ref() {
+                    for (uv, uc) in def.iter() {
+                        tmp.assign(uc * coeff);
+                        expanded.add_coeff(*uv, &tmp);
+                    }
+                } else {
+                    expanded.add_coeff(*v, coeff);
+                }
+            }
+            self.rational_pool.push(tmp);
+            expanded.retain(|_, c| !c.is_zero());
+            expanded
+        } else {
+            vars
+        };
+
+        if let Some(&slack) = self.lin_to_slack.get(&orig_vars) {
             return slack;
         }
 
-        let is_int_slack = self.is_int_expr(&vars);
+        let is_int_slack = self.is_int_expr(&orig_vars);
         let slack = self.mk_var(is_int_slack);
-
-        self.reals[slack] = self.row_value(&vars);
-
-        self.tableau[slack] = Some(vars.clone());
-        for &var in vars.keys() {
-            self.t_watches[var].insert(slack);
-        }
-        self.lin_to_slack.insert(vars, slack);
-
+        self.slack_defs[slack] = Some(orig_vars.clone());
+        self.lin_to_slack.insert(orig_vars, slack);
         slack
+    }
+
+    #[inline]
+    fn is_unbounded(&self, var: ArithVar) -> bool {
+        !matches!(self.lbs[var].1.rational_part(), Rational::Finite(_)) && !matches!(self.ubs[var].1.rational_part(), Rational::Finite(_))
+    }
+
+    fn activate_slack(&mut self, slack: ArithVar) {
+        debug_assert!(!self.slack_active[slack]);
+        let mut row = SparseRow::new();
+        let mut tmp = self.rational_pool.pop().unwrap_or_else(|| rug::Rational::from(0));
+        if let Some(orig) = self.slack_defs[slack].as_ref() {
+            for (v, coeff) in orig.iter() {
+                if let Some(basic_row) = self.tableau[*v].as_ref() {
+                    for (nb_var, nb_coeff) in basic_row.iter() {
+                        tmp.assign(nb_coeff * coeff);
+                        row.add_coeff(*nb_var, &tmp);
+                    }
+                } else {
+                    row.add_coeff(*v, coeff);
+                }
+            }
+        }
+        self.rational_pool.push(tmp);
+        row.retain(|_, c| !c.is_zero());
+
+        self.reals[slack] = self.row_value(&row);
+        for &v in row.keys() {
+            self.t_watches[v].insert(slack);
+        }
+        self.tableau[slack] = Some(row);
+        self.slack_active[slack] = true;
+    }
+
+    fn remove_basic_slack(&mut self, slack: ArithVar) {
+        if let Some(row) = self.tableau[slack].take() {
+            for &v in row.keys() {
+                self.t_watches[v].remove(&slack);
+            }
+        }
+        self.violated.remove(&slack);
+        self.slack_active[slack] = false;
     }
 
     #[inline]
@@ -159,6 +222,9 @@ impl LraTheory {
         self.bound_trail.push(BoundUpdate::LowerBound { lit: c_lit, var, val });
         self.lbs[var] = (lit, new_lb.clone());
 
+        if self.slack_defs[var].is_some() && !self.slack_active[var] {
+            self.activate_slack(var);
+        }
         if self.reals[var] < new_lb {
             if !self.is_basic(var) {
                 self.update(var, new_lb);
@@ -185,6 +251,9 @@ impl LraTheory {
         self.bound_trail.push(BoundUpdate::UpperBound { lit: c_lit, var, val });
         self.ubs[var] = (lit, new_ub.clone());
 
+        if self.slack_defs[var].is_some() && !self.slack_active[var] {
+            self.activate_slack(var);
+        }
         if self.reals[var] > new_ub {
             if !self.is_basic(var) {
                 self.update(var, new_ub);
@@ -521,16 +590,67 @@ impl LraTheory {
         }
         let target_len = self.trail_lim[level];
 
+        let mut freed_slacks: Vec<ArithVar> = Vec::new();
         for update in self.bound_trail.drain(target_len..).rev() {
-            match update {
-                BoundUpdate::LowerBound { lit, var, val } => self.lbs[var] = (lit, val),
-                BoundUpdate::UpperBound { lit, var, val } => self.ubs[var] = (lit, val),
+            let var = match update {
+                BoundUpdate::LowerBound { lit, var, val } => {
+                    self.lbs[var] = (lit, val);
+                    var
+                }
+                BoundUpdate::UpperBound { lit, var, val } => {
+                    self.ubs[var] = (lit, val);
+                    var
+                }
+            };
+            if self.slack_active[var] && !matches!(self.lbs[var].1.rational_part(), Rational::Finite(_)) && !matches!(self.ubs[var].1.rational_part(), Rational::Finite(_)) {
+                freed_slacks.push(var);
             }
         }
 
         // Relaxing bounds only widens intervals, so only currently violated rows can clear.
         self.violated.retain(|&v| self.tableau[v].is_some() && (self.reals[v] < self.lbs[v].1 || self.reals[v] > self.ubs[v].1));
         self.trail_lim.truncate(level);
+
+        if !freed_slacks.is_empty() {
+            freed_slacks.sort_unstable();
+            freed_slacks.dedup();
+
+            // Pass 1: drop unbounded basic slacks in O(row_len) with zero pivots.
+            let mut non_basic_freed = Vec::new();
+            for s in freed_slacks {
+                if !self.slack_active[s] || !self.is_unbounded(s) {
+                    continue;
+                }
+                if self.is_basic(s) {
+                    self.remove_basic_slack(s);
+                } else {
+                    non_basic_freed.push(s);
+                }
+            }
+
+            // Pass 2: pivot non-basic unbounded slacks back into the basis (preferring to
+            // return original user variables to non-basic) and drop them from the tableau.
+            for s in non_basic_freed {
+                if !self.slack_active[s] || !self.is_unbounded(s) {
+                    continue;
+                }
+                if self.is_basic(s) {
+                    self.remove_basic_slack(s);
+                    continue;
+                }
+                if self.t_watches[s].is_empty() {
+                    self.slack_active[s] = false;
+                    continue;
+                }
+
+                let leaving = self.t_watches[s].iter().copied().filter(|&b| self.tableau[b].is_some() && self.reals[b] >= self.lbs[b].1 && self.reals[b] <= self.ubs[b].1).min_by_key(|&b| (self.slack_defs[b].is_some(), self.tableau[b].as_ref().unwrap().len(), b));
+
+                if let Some(leaving) = leaving {
+                    self.pivot(s, leaving);
+                    self.remove_basic_slack(s);
+                }
+            }
+        }
     }
 
     /// Optimizes the given objective function, returning the optimal value.
