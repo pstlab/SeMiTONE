@@ -46,6 +46,8 @@ pub(super) struct LraTheory {
     bound_trail: Vec<BoundUpdate>,                           // Trail of bound updates for backtracking
     trail_lim: Vec<usize>,                                   // Trail limits
     rational_pool: Vec<rug::Rational>,                       // Pool of rational numbers for reuse
+    #[cfg(feature = "profiling")]
+    pub(super) total_pivots: usize,
 }
 
 impl LraTheory {
@@ -62,6 +64,8 @@ impl LraTheory {
             bound_trail: Vec::new(),
             trail_lim: Vec::new(),
             rational_pool: Vec::new(),
+            #[cfg(feature = "profiling")]
+            total_pivots: 0,
         }
     }
 
@@ -371,6 +375,10 @@ impl LraTheory {
         }
 
         self.pivot(entering, leaving);
+        #[cfg(feature = "profiling")]
+        {
+            self.total_pivots += 1;
+        }
 
         if self.reals[entering] < self.lbs[entering].1 || self.reals[entering] > self.ubs[entering].1 {
             self.violated.insert(entering);
@@ -629,6 +637,22 @@ impl LraTheory {
                 row.add_coeff(*v, &delta);
             }
         }
+    }
+
+    #[cfg(feature = "profiling")]
+    pub(super) fn tableau_stats(&self) -> (usize, usize, usize) {
+        let mut rows = 0usize;
+        let mut nnz = 0usize;
+        let mut max_len = 0usize;
+        for row in self.tableau.iter().flatten() {
+            rows += 1;
+            let len = row.len();
+            nnz += len;
+            if len > max_len {
+                max_len = len;
+            }
+        }
+        (rows, nnz, max_len)
     }
 }
 

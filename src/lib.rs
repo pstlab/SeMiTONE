@@ -17,12 +17,16 @@ mod euf_theory;
 mod lra_theory;
 #[cfg(feature = "parser")]
 pub mod parser;
+#[cfg(feature = "profiling")]
+mod profiling;
 mod proxy;
 pub mod rational;
 mod sat_solver;
 #[cfg(feature = "solver")]
 pub mod solver;
 
+#[cfg(feature = "profiling")]
+use crate::profiling::{SmtProf, TheoryKind};
 use crate::{
     ast::{ArithExpr, BoolExpr, EnumExpr, EufExpr, Expr},
     dl_theory::DlTheory,
@@ -53,6 +57,8 @@ pub struct SeMiTONE {
     dl_theory: DlTheory,
     euf_theory: EufTheory,
     notified_len: usize,
+    #[cfg(feature = "profiling")]
+    prof: SmtProf,
 }
 
 impl Default for SeMiTONE {
@@ -72,6 +78,8 @@ impl SeMiTONE {
             dl_theory: DlTheory::new(),
             euf_theory: EufTheory::new(),
             notified_len: 0,
+            #[cfg(feature = "profiling")]
+            prof: SmtProf::default(),
         }
     }
 
@@ -736,6 +744,8 @@ impl SeMiTONE {
     /// notifications beyond the restored trail.
     /// Returns the list of retracted literals in reverse chronological order (LIFO).
     pub fn cancel_until(&mut self, level: usize) -> Vec<Lit> {
+        #[cfg(feature = "profiling")]
+        let t0 = SmtProf::start();
         let retracted = self.sat_solver.cancel_until(level);
         self.lra_theory.cancel_until(level);
         self.enum_theory.cancel_until(level);
@@ -743,7 +753,8 @@ impl SeMiTONE {
         self.euf_theory.cancel_until(level);
 
         self.notified_len = self.sat_solver.trail.len();
-
+        #[cfg(feature = "profiling")]
+        self.prof.stop_cancel(t0);
         retracted
     }
 
@@ -773,8 +784,18 @@ impl SeMiTONE {
     /// The returned `backtrack_level` is the suggested non-chronological level to
     /// backtrack to, and `no_good` is a conflict explanation suitable for learning.
     pub fn propagate(&mut self) -> Result<(), (usize, Vec<Lit>)> {
+        #[cfg(feature = "profiling")]
+        self.prof.on_prop_call();
+
         let base_level = self.user_scopes_len();
-        if let Err((bt_level, conflict)) = self.sat_solver.propagate() {
+        #[cfg(feature = "profiling")]
+        let t0 = SmtProf::start();
+        let sat_res = self.sat_solver.propagate();
+        #[cfg(feature = "profiling")]
+        self.prof.stop_sat_prop(t0);
+        if let Err((bt_level, conflict)) = sat_res {
+            #[cfg(feature = "profiling")]
+            self.prof.on_sat_conflict();
             return Err((bt_level.max(base_level), conflict));
         }
 
@@ -782,6 +803,10 @@ impl SeMiTONE {
             let lit = self.sat_solver.trail[self.notified_len];
 
             if let Some(constraint) = self.registry.get_constraint(lit.var()) {
+                #[cfg(feature = "profiling")]
+                let kind = TheoryKind::of(constraint);
+                #[cfg(feature = "profiling")]
+                let t0 = SmtProf::start();
                 let theory_result = match (constraint, lit.sign()) {
                     (TheoryConstraint::LraLb(var, bound), false) => self.lra_theory.set_lb(Some(lit), *var, bound.clone()),
                     (TheoryConstraint::LraLb(var, bound), true) => {
@@ -837,16 +862,37 @@ impl SeMiTONE {
                         self.euf_theory.assert_disequality(*t1, *t2, lit)
                     }
                 };
+                #[cfg(feature = "profiling")]
+                self.prof.stop_notify(t0, kind);
 
                 if let Err(lemma) = theory_result {
-                    return Err(self.sat_solver.analyze_conflict(&lemma));
+                    #[cfg(feature = "profiling")]
+                    self.prof.on_notify_conflict(kind);
+                    #[cfg(feature = "profiling")]
+                    let ta = SmtProf::start();
+                    let res = self.sat_solver.analyze_conflict(&lemma);
+                    #[cfg(feature = "profiling")]
+                    self.prof.stop_analyze(ta);
+                    return Err(res);
                 }
             }
             self.notified_len += 1;
         }
 
-        if let Err(conflict) = self.lra_theory.check() {
-            return Err(self.sat_solver.analyze_conflict(&conflict));
+        #[cfg(feature = "profiling")]
+        let t0 = SmtProf::start();
+        let lra_res = self.lra_theory.check();
+        #[cfg(feature = "profiling")]
+        self.prof.stop_lra_check(t0);
+        if let Err(conflict) = lra_res {
+            #[cfg(feature = "profiling")]
+            self.prof.on_lra_check_conflict();
+            #[cfg(feature = "profiling")]
+            let ta = SmtProf::start();
+            let res = self.sat_solver.analyze_conflict(&conflict);
+            #[cfg(feature = "profiling")]
+            self.prof.stop_analyze(ta);
+            return Err(res);
         }
         Ok(())
     }
@@ -1288,6 +1334,11 @@ impl SeMiTONE {
     /// Simplifies the SAT solver's internal database of clauses and variables.
     pub fn simplify(&mut self) -> bool {
         self.sat_solver.simplify_db()
+    }
+
+    #[cfg(feature = "profiling")]
+    pub fn debug_stats(&self) -> String {
+        self.prof.format_stats(self.sat_solver.num_vars(), self.lra_theory.total_pivots, self.lra_theory.tableau_stats())
     }
 }
 
