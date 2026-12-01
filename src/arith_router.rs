@@ -17,9 +17,8 @@ pub(crate) struct IneqFlags {
 
 #[cfg(feature = "dl")]
 mod imp {
-    use super::RouteResult;
+    use super::{IneqFlags, RouteResult};
     use crate::{
-        arith_router::IneqFlags,
         dl_theory::{DlTheory, DlVar},
         lra_theory::{ArithVar, LraTheory, SparseRow},
         rational::{InfRational, Rational},
@@ -49,6 +48,8 @@ mod imp {
         recorded_lits: FxHashSet<Lit>,
         queued_replay: FxHashSet<Lit>,
         pending_lra_replay: Vec<DlEdge>,
+        /// Edges replayed into LRA at a decision level higher than their SAT assignment level.
+        out_of_order_replays: Vec<(usize, DlEdge)>,
     }
 
     impl ArithRouter {
@@ -63,6 +64,7 @@ mod imp {
                 recorded_lits: FxHashSet::default(),
                 queued_replay: FxHashSet::default(),
                 pending_lra_replay: Vec::new(),
+                out_of_order_replays: Vec::new(),
             }
         }
 
@@ -206,40 +208,58 @@ mod imp {
         }
 
         /// Replays already-assigned DL literals whose variables were promoted to LRA.
-        pub(crate) fn flush_pending_to_lra(&mut self, sat: &SatSolver, lra: &mut LraTheory) -> Result<(), Vec<Lit>> {
+        /// Returns `Ok(true)` if any LRA bound was tightened.
+        pub(crate) fn flush_pending_to_lra(&mut self, sat: &SatSolver, lra: &mut LraTheory) -> Result<bool, Vec<Lit>> {
+            let cur_lvl = sat.decision_level();
+            let mut changed = false;
+
             while let Some(edge) = self.pending_lra_replay.pop() {
-                match sat.lit_value(edge.lit) {
-                    Some(true) => {
-                        if let Err(lemma) = self.apply_dl_edge_to_lra(lra, edge.from, edge.to, &edge.bound, edge.lit, false) {
-                            if sat.lit_level(edge.lit) == Some(0) {
-                                self.pending_lra_replay.push(edge);
-                            }
-                            return Err(lemma);
+                let Some(val) = sat.lit_value(edge.lit) else {
+                    continue;
+                };
+                let lit_lvl = sat.lit_level(edge.lit).unwrap_or(0);
+                let (guard, negated) = if val { (edge.lit, false) } else { (!edge.lit, true) };
+
+                match self.apply_dl_edge_to_lra(lra, edge.from, edge.to, &edge.bound, guard, negated) {
+                    Ok(c) => {
+                        changed |= c;
+                        if lit_lvl < cur_lvl {
+                            self.out_of_order_replays.push((cur_lvl, edge));
                         }
                     }
-                    Some(false) => {
-                        if let Err(lemma) = self.apply_dl_edge_to_lra(lra, edge.from, edge.to, &edge.bound, !edge.lit, true) {
-                            if sat.lit_level(edge.lit) == Some(0) {
-                                self.pending_lra_replay.push(edge);
-                            }
-                            return Err(lemma);
+                    Err(lemma) => {
+                        if lit_lvl < cur_lvl {
+                            self.pending_lra_replay.push(edge);
                         }
+                        return Err(lemma);
                     }
-                    None => {}
                 }
             }
-            Ok(())
+            Ok(changed)
+        }
+
+        /// Re-queues out-of-order replays undone by `LraTheory::cancel_until(level)`.
+        pub(crate) fn on_cancel_until(&mut self, level: usize) {
+            let mut i = 0;
+            while i < self.out_of_order_replays.len() {
+                if self.out_of_order_replays[i].0 > level {
+                    let (_, edge) = self.out_of_order_replays.swap_remove(i);
+                    self.pending_lra_replay.push(edge);
+                } else {
+                    i += 1;
+                }
+            }
         }
 
         /// Mirrors a propagated `DlLeq(from, to, bound)` into `LraTheory` if either endpoint is mixed.
-        pub(crate) fn mirror_dl_to_lra(&self, lra: &mut LraTheory, from: DlVar, to: DlVar, bound: &InfRational, lit: Lit) -> Result<bool, Vec<Lit>> {
+        pub(crate) fn mirror_dl_to_lra(&self, lra: &mut LraTheory, from: DlVar, to: DlVar, bound: &InfRational, lit: Lit, negated: bool) -> Result<bool, Vec<Lit>> {
             let a_from = self.dl_to_arith.get(&from).copied();
             let a_to = self.dl_to_arith.get(&to).copied();
             let is_mixed = a_from.is_some_and(|v| self.lra_vars.contains(&v)) || a_to.is_some_and(|v| self.lra_vars.contains(&v));
             if !is_mixed {
                 return Ok(false);
             }
-            self.apply_dl_edge_to_lra(lra, from, to, bound, lit, lit.sign())
+            self.apply_dl_edge_to_lra(lra, from, to, bound, lit, negated)
         }
 
         fn apply_dl_edge_to_lra(&self, lra: &mut LraTheory, from: DlVar, to: DlVar, bound: &InfRational, guard: Lit, negated: bool) -> Result<bool, Vec<Lit>> {
@@ -336,11 +356,13 @@ mod imp {
         #[inline(always)]
         pub(crate) fn mark_lra_vars(&mut self, _: &SparseRow) {}
         #[inline(always)]
-        pub(crate) fn flush_pending_to_lra(&mut self, _: &SatSolver, _: &mut LraTheory) -> Result<(), Vec<Lit>> {
-            Ok(())
+        pub(crate) fn flush_pending_to_lra(&mut self, _: &SatSolver, _: &mut LraTheory) -> Result<bool, Vec<Lit>> {
+            Ok(false)
         }
         #[inline(always)]
-        pub(crate) fn mirror_dl_to_lra(&self, _: &mut LraTheory, _: DlVar, _: DlVar, _: &InfRational, _: Lit) -> Result<bool, Vec<Lit>> {
+        pub(crate) fn on_cancel_until(&mut self, _: usize) {}
+        #[inline(always)]
+        pub(crate) fn mirror_dl_to_lra(&self, _: &mut LraTheory, _: DlVar, _: DlVar, _: &InfRational, _: Lit, _: bool) -> Result<bool, Vec<Lit>> {
             Ok(false)
         }
         #[inline(always)]

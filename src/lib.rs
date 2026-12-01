@@ -759,6 +759,7 @@ impl SeMiTONE {
         let t0 = SmtProf::start();
         let retracted = self.sat_solver.cancel_until(level);
         self.lra_theory.cancel_until(level);
+        self.router.on_cancel_until(level);
         self.enum_theory.cancel_until(level);
         self.dl_theory.cancel_until(level);
         self.euf_theory.cancel_until(level);
@@ -809,8 +810,17 @@ impl SeMiTONE {
             self.prof.on_sat_conflict();
             return Err((bt_level.max(base_level), conflict));
         }
-        if let Err(lemma) = self.router.flush_pending_to_lra(&self.sat_solver, &mut self.lra_theory) {
-            return Err(self.sat_solver.analyze_conflict(&lemma));
+        let mut lra_changed = false;
+        match self.router.flush_pending_to_lra(&self.sat_solver, &mut self.lra_theory) {
+            Ok(c) => lra_changed |= c,
+            Err(lemma) => {
+                #[cfg(feature = "profiling")]
+                let t_an = SmtProf::start();
+                let res = self.sat_solver.analyze_conflict(&lemma);
+                #[cfg(feature = "profiling")]
+                self.prof.stop_analyze(t_an);
+                return Err(res);
+            }
         }
 
         while self.notified_len < self.sat_solver.trail.len() {
@@ -852,7 +862,11 @@ impl SeMiTONE {
                     }
                     (TheoryConstraint::EnumEq(var, val), false) => self.enum_theory.set_eq(Some(lit), *var, *val),
                     (TheoryConstraint::EnumEq(var, val), true) => self.enum_theory.set_neq(Some(lit), *var, *val),
-                    (TheoryConstraint::DlLeq(from, to, bound), false) => self.dl_theory.assert_edge(*from, *to, bound.clone(), lit).and_then(|c| self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit).map(|m| c || m)),
+                    (TheoryConstraint::DlLeq(from, to, bound), false) => self.dl_theory.assert_edge(*from, *to, bound.clone(), lit).and_then(|c| {
+                        let m = self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit, false)?;
+                        lra_changed |= m;
+                        Ok(c || m)
+                    }),
                     (TheoryConstraint::DlLeq(from, to, bound), true) => {
                         let rat_part = bound.rational_part().clone();
                         let neg_rat = match rat_part {
@@ -864,7 +878,11 @@ impl SeMiTONE {
                         let neg_inf = -bound.infinitesimal_part().clone() - rug::Rational::from(1);
                         let neg_bound = InfRational::new(neg_rat, neg_inf);
 
-                        self.dl_theory.assert_edge(*to, *from, neg_bound, lit).and_then(|c| self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit).map(|m| c || m))
+                        self.dl_theory.assert_edge(*to, *from, neg_bound, lit).and_then(|c| {
+                            let m = self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit, true)?;
+                            lra_changed |= m;
+                            Ok(c || m)
+                        })
                     }
                     (TheoryConstraint::EufEq(t1, t2), false) => {
                         self.euf_theory.merge(*t1, *t2, Some(lit));
