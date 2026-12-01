@@ -27,12 +27,18 @@ impl fmt::Display for BoolVar {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Watcher {
+    clause: usize,
+    blocker: Lit,
+}
+
 pub type Conflict = (usize, Vec<Lit>);
 
 pub(super) struct SatSolver {
     assigns: Vec<Option<bool>>,       // Current assignments of boolean variables (None = unassigned, Some(true/false) = assigned)
     clauses: Vec<Clause>,             // List of clauses in the solver
-    watches: Vec<Vec<usize>>,         // Watch lists for each literal (positive and negative)
+    watches: Vec<Vec<Watcher>>,       // Watch lists for each literal (positive and negative)
     reason: Vec<Option<usize>>,       // Reason for each variable's assignment
     seen: Vec<bool>,                  // Temporary storage for conflict analysis
     analyze_toclear: Vec<BoolVar>,    // Temporary storage for conflict analysis
@@ -102,7 +108,7 @@ impl SatSolver {
         let (scope_level, clauses_len) = self.user_scopes.pop()?;
         let undone = self.cancel_until(scope_level - 1);
         for watch_list in self.watches.iter_mut() {
-            watch_list.retain(|&idx| idx < clauses_len);
+            watch_list.retain(|w| w.clause < clauses_len);
         }
         self.clauses.truncate(clauses_len);
         Some(undone)
@@ -122,27 +128,34 @@ impl SatSolver {
             let mut conflict = None;
 
             for i in 0..watches.len() {
-                let clause_idx = watches[i];
-                // Keep the first watched literal as the other watcher and the second as the falsified one.
-                if self.clauses[clause_idx].lits[0] == falsified {
-                    self.clauses[clause_idx].lits.swap(0, 1);
-                }
-
-                // Check if clause is already satisfied
-                let first = self.clauses[clause_idx].lits[0];
-                if self.lit_value(first) == Some(true) {
-                    watches[keep] = clause_idx;
+                let w = watches[i];
+                // Fast path: clause already satisfied by blocker, no access to `self.clauses`.
+                if self.lit_value(w.blocker) == Some(true) {
+                    watches[keep] = w;
                     keep += 1;
                     continue;
                 }
 
-                // Find a replacement watcher that is not currently false.
+                let clause_idx = w.clause;
+                let lits = &mut self.clauses[clause_idx].lits;
+                if lits[0] == falsified {
+                    lits.swap(0, 1);
+                }
+
+                let first = lits[0];
+                let new_w = Watcher { clause: clause_idx, blocker: first };
+                if first != w.blocker && lit_val(&self.assigns, first) == Some(true) {
+                    watches[keep] = new_w;
+                    keep += 1;
+                    continue;
+                }
+
                 let mut found_replacement = false;
-                for j in 2..self.clauses[clause_idx].lits.len() {
-                    let next_lit = self.clauses[clause_idx].lits[j];
-                    if self.lit_value(next_lit) != Some(false) {
-                        self.clauses[clause_idx].lits.swap(1, j);
-                        self.watches[next_lit.index()].push(clause_idx);
+                for j in 2..lits.len() {
+                    let next_lit = lits[j];
+                    if lit_val(&self.assigns, next_lit) != Some(false) {
+                        lits.swap(1, j);
+                        self.watches[next_lit.index()].push(new_w);
                         found_replacement = true;
                         break;
                     }
@@ -152,8 +165,7 @@ impl SatSolver {
                     continue;
                 }
 
-                // If we reach here, the clause is either unit or unsatisfied
-                watches[keep] = clause_idx;
+                watches[keep] = new_w;
                 keep += 1;
                 if !self.enqueue(first, Some(clause_idx)) {
                     let tail = watches.len() - (i + 1);
@@ -352,8 +364,8 @@ impl SatSolver {
                 let clause = Clause::new(simplified_lits);
                 trace!("Adding clause {}: {}", clause_index, clause);
 
-                self.watches[clause.lits[0].index()].push(clause_index);
-                self.watches[clause.lits[1].index()].push(clause_index);
+                self.watches[clause.lits[0].index()].push(Watcher { clause: clause_index, blocker: clause.lits[1] });
+                self.watches[clause.lits[1].index()].push(Watcher { clause: clause_index, blocker: clause.lits[0] });
                 self.clauses.push(clause);
 
                 if is_unit {
@@ -449,11 +461,17 @@ impl SatSolver {
         }
         for (idx, c) in self.clauses.iter().enumerate() {
             debug_assert!(c.lits.len() >= 2, "unit/empty clause survived root propagation");
-            self.watches[c.lits[0].index()].push(idx);
-            self.watches[c.lits[1].index()].push(idx);
+            self.watches[c.lits[0].index()].push(Watcher { clause: idx, blocker: c.lits[1] });
+            self.watches[c.lits[1].index()].push(Watcher { clause: idx, blocker: c.lits[0] });
         }
         true
     }
+}
+
+#[inline(always)]
+fn lit_val(assigns: &[Option<bool>], lit: Lit) -> Option<bool> {
+    let val = assigns[lit.var().0];
+    if lit.sign() { val.map(|v| !v) } else { val }
 }
 
 impl fmt::Display for SatSolver {

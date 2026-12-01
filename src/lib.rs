@@ -172,6 +172,15 @@ impl SeMiTONE {
     /// Returns `Ok(())` when accepted, or `Err(Conflict)` when the clause
     /// is inconsistent at the current scope or requires a structural backtrack.
     pub fn add_clause(&mut self, clause: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
+        #[cfg(feature = "profiling")]
+        let t = SmtProf::start();
+        let res = self.add_clause_inner(clause);
+        #[cfg(feature = "profiling")]
+        self.prof.stop_add_clause(t);
+        res
+    }
+
+    fn add_clause_inner(&mut self, clause: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
         self.sat_solver.add_clause(clause)
     }
 
@@ -213,28 +222,28 @@ impl SeMiTONE {
                         _ => clause.push(target_lit),
                     }
                 }
-                self.add_clause(clause)
+                self.add_clause_inner(clause)
             }
             (BoolExpr::Lt(e1, e2), true) | (BoolExpr::Ge(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, true);
-                self.add_clause([lit])
+                self.add_clause_inner([lit])
             }
             (BoolExpr::Le(e1, e2), true) | (BoolExpr::Gt(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, false);
-                self.add_clause([lit])
+                self.add_clause_inner([lit])
             }
             (BoolExpr::Ge(e1, e2), true) | (BoolExpr::Lt(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, false);
-                self.add_clause([lit])
+                self.add_clause_inner([lit])
             }
             (BoolExpr::Gt(e1, e2), true) | (BoolExpr::Le(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, true);
-                self.add_clause([lit])
+                self.add_clause_inner([lit])
             }
             _ => {
                 let lit = self.encode_bool(expr)?;
                 let target_lit = if polarity { lit } else { !lit };
-                self.add_clause([target_lit])
+                self.add_clause_inner([target_lit])
             }
         }
     }
@@ -797,6 +806,15 @@ impl SeMiTONE {
     /// backtrack to, and `no_good` is a conflict explanation suitable for learning.
     pub fn propagate(&mut self) -> Result<(), (usize, Vec<Lit>)> {
         #[cfg(feature = "profiling")]
+        let t = SmtProf::start();
+        let res = self.propagate_inner();
+        #[cfg(feature = "profiling")]
+        self.prof.stop_prop_total(t);
+        res
+    }
+
+    fn propagate_inner(&mut self) -> Result<(), (usize, Vec<Lit>)> {
+        #[cfg(feature = "profiling")]
         self.prof.on_prop_call();
 
         let base_level = self.user_scopes_len();
@@ -939,13 +957,13 @@ impl SeMiTONE {
     pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
         let init_level = self.decision_level();
         'probe_loop: loop {
-            if let Err((bt_level, lemma)) = self.propagate() {
+            if let Err((bt_level, lemma)) = self.propagate_inner() {
                 if self.decision_level() == 0 || bt_level < init_level {
                     return Err((bt_level, lemma));
                 }
                 self.cancel_until(bt_level);
                 let mut cur_lemma = lemma;
-                while let Err((next_bt, next_lemma)) = self.add_clause(cur_lemma) {
+                while let Err((next_bt, next_lemma)) = self.add_clause_inner(cur_lemma) {
                     if self.decision_level() == 0 || next_bt < init_level {
                         return Err((next_bt, next_lemma));
                     }
@@ -1391,7 +1409,7 @@ mod tests {
         let expr = (&a | &b) & (&!&b | &c) & (!&b | !&c) & !&a;
 
         let _ = solver.assert(expr);
-        assert!(solver.propagate().is_err(), "The solver should detect that the system is unsatisfiable");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the system is unsatisfiable");
     }
 
     #[test]
@@ -1403,7 +1421,7 @@ mod tests {
         let expr = (x.clone().gt(10)) & (x.lt(5));
 
         assert!(solver.assert(expr).is_ok());
-        assert!(solver.propagate().is_err(), "The solver should detect that the system is unsatisfiable");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the system is unsatisfiable");
     }
 
     #[test]
@@ -1415,7 +1433,7 @@ mod tests {
         let expr = (x.clone().eq(5)) & (x.gt(6));
 
         assert!(solver.assert(expr).is_ok());
-        assert!(solver.propagate().is_err(), "The solver should detect that the system is unsatisfiable");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the system is unsatisfiable");
     }
 
     #[test]
@@ -1434,7 +1452,7 @@ mod tests {
         let expr = eq_expr & gt_x & gt_y;
 
         let _ = solver.assert(expr);
-        assert!(solver.propagate().is_err(), "The solver should detect that the system is unsatisfiable");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the system is unsatisfiable");
     }
 
     #[test]
@@ -1463,25 +1481,25 @@ mod tests {
         solver.push();
         assert!(solver.assert(!x.clone().lt(5)).is_ok());
         assert!(solver.assert(x.clone().lt(4)).is_ok());
-        assert!(solver.propagate().is_err());
+        assert!(solver.propagate_inner().is_err());
         solver.pop();
 
         solver.push();
         assert!(solver.assert(!x.clone().le(5)).is_ok());
         assert!(solver.assert(x.clone().le(5)).is_ok());
-        assert!(solver.propagate().is_err());
+        assert!(solver.propagate_inner().is_err());
         solver.pop();
 
         solver.push();
         assert!(solver.assert(!x.clone().ge(5)).is_ok());
         assert!(solver.assert(x.clone().ge(5)).is_ok());
-        assert!(solver.propagate().is_err());
+        assert!(solver.propagate_inner().is_err());
         solver.pop();
 
         solver.push();
         assert!(solver.assert(!x.clone().gt(5)).is_ok());
         assert!(solver.assert(x.clone().gt(5)).is_ok());
-        assert!(solver.propagate().is_err());
+        assert!(solver.propagate_inner().is_err());
         solver.pop();
     }
 
@@ -1505,7 +1523,7 @@ mod tests {
         let expr = e.eq(3);
 
         let _ = solver.assert(expr);
-        assert!(solver.propagate().is_err(), "The solver should detect that the enum variable cannot take a value outside its domain");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the enum variable cannot take a value outside its domain");
     }
 
     #[test]
@@ -1517,7 +1535,7 @@ mod tests {
         let expr = !(e.clone().eq(1)) & !(e.clone().eq(2));
 
         let _ = solver.assert(expr);
-        assert!(solver.propagate().is_err(), "The solver should detect that the enum variable cannot take a value outside its domain");
+        assert!(solver.propagate_inner().is_err(), "The solver should detect that the enum variable cannot take a value outside its domain");
     }
 
     #[test]
@@ -1530,7 +1548,7 @@ mod tests {
         let _ = solver.assert(BoolExpr::DlLe(zero, t1, rug::Rational::from(10))); // t1 - zero <= 10
         let _ = solver.assert(BoolExpr::DlLe(t1, t2, rug::Rational::from(5))); // t2 - t1 <= 5
 
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         assert_eq!(solver.get_dl_bounds(t1).1, InfRational::from(10));
         assert_eq!(solver.get_dl_bounds(t2).1, InfRational::from(15));
@@ -1546,7 +1564,7 @@ mod tests {
         let _ = solver.assert(BoolExpr::DlLe(zero, t1, rug::Rational::from(8))); // t1 <= 8
         let _ = solver.assert(BoolExpr::DlGe(zero, t1, rug::Rational::from(3))); // t1 >= 3
 
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
         assert_eq!(solver.get_dl_bounds(t1), (InfRational::from(3), InfRational::from(8)));
     }
 
@@ -1557,7 +1575,7 @@ mod tests {
         let t1 = solver.new_dl_var();
 
         let _ = solver.assert(BoolExpr::DlEq(zero, t1, rug::Rational::from(7)));
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         assert_eq!(solver.get_dl_bounds(t1), (InfRational::from(7), InfRational::from(7)));
     }
@@ -1572,7 +1590,7 @@ mod tests {
         let _ = solver.assert(BoolExpr::DlLe(a, b, rug::Rational::from(5)));
         let _ = solver.assert(BoolExpr::DlLe(b, a, rug::Rational::from(-10)));
 
-        assert!(solver.propagate().is_err(), "the negative cycle must produce a conflict");
+        assert!(solver.propagate_inner().is_err(), "the negative cycle must produce a conflict");
     }
 
     #[test]
@@ -1586,7 +1604,7 @@ mod tests {
         let _ = solver.assert(BoolExpr::DlLe(a, b, rug::Rational::from(0)));
         let _ = solver.assert(BoolExpr::DlLt(b, a, rug::Rational::from(0)));
 
-        assert!(solver.propagate().is_err());
+        assert!(solver.propagate_inner().is_err());
     }
 
     #[test]
@@ -1598,7 +1616,7 @@ mod tests {
         let _ = solver.assert(BoolExpr::DlLe(a, b, rug::Rational::from(0)));
         let _ = solver.assert(BoolExpr::DlLe(b, a, rug::Rational::from(0)));
 
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
         assert_eq!(solver.get_dl_bounds(b), solver.get_dl_bounds(a), "b == a == 0");
     }
 
@@ -1610,7 +1628,7 @@ mod tests {
 
         solver.push();
         let _ = solver.assert(BoolExpr::DlLe(zero, t1, rug::Rational::from(4)));
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
         assert_eq!(solver.get_dl_bounds(t1).1, InfRational::from(4));
         solver.pop();
 
@@ -1628,7 +1646,7 @@ mod tests {
 
         let neg_le = BoolExpr::Not(Box::new(BoolExpr::DlLe(a, b, rug::Rational::from(4))));
         let _ = solver.assert(neg_le);
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         let (lb_b, _) = solver.get_dl_bounds(b);
         assert!(lb_b > InfRational::from(4), "!(b - a <= 4) must imply b - a > 4, found lb(b) = {:?}", lb_b);
@@ -1648,12 +1666,12 @@ mod tests {
 
         // Assignment at level 0
         assert!(solver.assert(&a).is_ok());
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
         assert_eq!(solver.get_lit_val_and_level(lit_a), Some((true, 0)));
 
         // Decision at level 1
         assert!(solver.decide(!lit_b));
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
         assert_eq!(solver.get_lit_val_and_level(lit_b), Some((false, 1)));
 
         // Backtrack to level 0
@@ -1673,7 +1691,7 @@ mod tests {
 
         // Assign `a` to true at level 0
         assert!(solver.assert(&a).is_ok());
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         let vars_before = solver.num_vars();
 
@@ -1705,17 +1723,17 @@ mod tests {
 
         // Level 0 constraint: b - a <= 5
         assert!(solver.assert(BoolExpr::DlLe(a, b, rug::Rational::from(5))).is_ok());
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         // Simulate a resolver rho -> (b - a >= 10), incompatible with b - a <= 5
         let rho = solver.new_lit();
         let dl_cnstr = solver.track_expr(BoolExpr::DlGe(a, b, rug::Rational::from(10))).unwrap();
-        assert!(solver.add_clause([!rho, dl_cnstr]).is_ok());
-        assert!(solver.propagate().is_ok());
+        assert!(solver.add_clause_inner([!rho, dl_cnstr]).is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         // Level 1: decide(rho)
         assert!(solver.decide(rho));
-        let prop_res = solver.propagate();
+        let prop_res = solver.propagate_inner();
         assert!(prop_res.is_err(), "Activating rho must generate a conflict in Difference Logic");
 
         let (bt_level, lemma) = prop_res.unwrap_err();
@@ -1728,8 +1746,8 @@ mod tests {
 
         // Backtrack and learn the lemma (as in backtrack_and_learn of chronoxide)
         solver.cancel_until(bt_level);
-        assert!(solver.add_clause(lemma).is_ok());
-        assert!(solver.propagate().is_ok());
+        assert!(solver.add_clause_inner(lemma).is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         // After learning the lemma and propagating at level 0, both dl_cnstr and rho must be false!
         assert_eq!(solver.get_lit_val_and_level(dl_cnstr), Some((false, 0)), "dl_cnstr must be forced to false at level 0");
@@ -1746,14 +1764,14 @@ mod tests {
         // Level 1: decide r1, which imposes c - a <= 5
         let r1 = solver.new_lit();
         let c_ac = solver.track_expr(BoolExpr::DlLe(a, c, rug::Rational::from(5))).unwrap();
-        assert!(solver.add_clause([!r1, c_ac]).is_ok());
+        assert!(solver.add_clause_inner([!r1, c_ac]).is_ok());
         assert!(solver.decide(r1));
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         // Level 2: unrelated decision (to verify the non-chronological jump from 3 to 1)
         let dummy = solver.new_lit();
         assert!(solver.decide(dummy));
-        assert!(solver.propagate().is_ok());
+        assert!(solver.propagate_inner().is_ok());
 
         // Level 3: decide r2, which propagates TWO DL constraints:
         // b - a >= 4 (a - b <= -4) AND c - b >= 4 (b - c <= -4)
@@ -1762,11 +1780,11 @@ mod tests {
         let r2 = solver.new_lit();
         let c_ab = solver.track_expr(BoolExpr::DlGe(a, b, rug::Rational::from(4))).unwrap();
         let c_bc = solver.track_expr(BoolExpr::DlGe(b, c, rug::Rational::from(4))).unwrap();
-        assert!(solver.add_clause([!r2, c_ab]).is_ok());
-        assert!(solver.add_clause([!r2, c_bc]).is_ok());
+        assert!(solver.add_clause_inner([!r2, c_ab]).is_ok());
+        assert!(solver.add_clause_inner([!r2, c_bc]).is_ok());
 
         assert!(solver.decide(r2));
-        let err = solver.propagate().expect_err("The DL cycle must cause a conflict at level 3");
+        let err = solver.propagate_inner().expect_err("The DL cycle must cause a conflict at level 3");
 
         let (bt_level, lemma) = err;
         // Thanks to analyze_conflict (1-UIP), c_ab and c_bc resolve to !r2,
@@ -1775,7 +1793,7 @@ mod tests {
         assert_eq!(lemma[0], !r2, "The first literal in the lemma must be the 1-UIP !r2");
 
         solver.cancel_until(bt_level);
-        assert!(solver.add_clause(lemma).is_ok());
+        assert!(solver.add_clause_inner(lemma).is_ok());
         assert_eq!(solver.get_lit_val_and_level(r2), Some((false, 1)), "!r2 must be propagated immediately at level 1");
     }
 }
