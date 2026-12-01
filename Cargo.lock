@@ -863,13 +863,14 @@ dependencies = [
 
 [[package]]
 name = "semitone"
-version = "0.0.51"
+version = "0.0.52"
 dependencies = [
  "criterion",
  "num-traits",
  "rand 0.10.4",
  "rug",
  "rustc-hash",
+ "serde",
  "smt2parser",
  "tracing",
  "tracing-subscriber",

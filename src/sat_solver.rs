@@ -55,6 +55,12 @@ pub(super) struct SatSolver {
     num_learnts: usize,
     learnts_since_reduce: usize,
     reduce_interval: usize,
+
+    db_reductions: usize,
+    clauses_deleted: usize,
+    learnt_added: usize,
+    learnt_lits_sum: usize,
+    learnt_lbd_sum: usize,
 }
 
 impl SatSolver {
@@ -79,6 +85,12 @@ impl SatSolver {
             num_learnts: 0,
             learnts_since_reduce: 0,
             reduce_interval: 2000,
+
+            db_reductions: 0,
+            clauses_deleted: 0,
+            learnt_added: 0,
+            learnt_lits_sum: 0,
+            learnt_lbd_sum: 0,
         };
         sat.mk_var();
         sat.enqueue(Lit::TRUE, None);
@@ -518,6 +530,7 @@ impl SatSolver {
                     self.reduce_db();
                 }
 
+                let clause_len = simplified_lits.len();
                 let clause_index = self.clauses.len();
                 let clause = Clause { lits: simplified_lits, learnt, lbd };
                 trace!("Adding clause {}: {}", clause_index, clause);
@@ -529,6 +542,9 @@ impl SatSolver {
                 if learnt {
                     self.num_learnts += 1;
                     self.learnts_since_reduce += 1;
+                    self.learnt_added += 1;
+                    self.learnt_lits_sum += clause_len;
+                    self.learnt_lbd_sum += lbd as usize;
                 }
 
                 if is_unit {
@@ -642,6 +658,8 @@ impl SatSolver {
         }
         self.clauses = new_clauses;
         self.num_learnts -= num_deleted;
+        self.db_reductions += 1;
+        self.clauses_deleted += num_deleted;
 
         for r in &mut self.reason {
             if let Some(old_idx) = *r {
@@ -704,6 +722,10 @@ impl SatSolver {
             self.watches[c.lits[1].index()].push(Watcher { clause: idx, blocker: c.lits[0] });
         }
         true
+    }
+
+    pub(super) fn db_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        (self.clauses.len(), self.num_learnts, self.db_reductions, self.clauses_deleted, self.learnt_added, self.learnt_lits_sum, self.learnt_lbd_sum)
     }
 }
 
