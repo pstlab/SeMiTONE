@@ -31,13 +31,14 @@ use crate::{
     enum_theory::EnumTheory,
     euf_theory::EufTheory,
     lra_theory::{ArithVar, LraTheory, SparseRow, tighten_int_bound},
-    profiling::{SmtProf, SmtStats, TheoryKind},
+    profiling::{SmtProf, TheoryKind},
     proxy::{ProxyRegistry, TheoryConstraint},
     rational::{InfRational, Rational},
     sat_solver::{Conflict, SatSolver},
 };
 pub use dl_theory::DlVar;
 pub use euf_theory::FuncId;
+pub use profiling::{SmtStats, TimingStats};
 use rug::Assign;
 use rustc_hash::FxHashSet;
 pub use sat_solver::{BoolVar, Lit};
