@@ -957,13 +957,13 @@ impl SeMiTONE {
     pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
         let init_level = self.decision_level();
         'probe_loop: loop {
-            if let Err((bt_level, lemma)) = self.propagate_inner() {
+            if let Err((bt_level, lemma)) = self.propagate() {
                 if self.decision_level() == 0 || bt_level < init_level {
                     return Err((bt_level, lemma));
                 }
                 self.cancel_until(bt_level);
                 let mut cur_lemma = lemma;
-                while let Err((next_bt, next_lemma)) = self.add_clause_inner(cur_lemma) {
+                while let Err((next_bt, next_lemma)) = self.add_clause(cur_lemma) {
                     if self.decision_level() == 0 || next_bt < init_level {
                         return Err((next_bt, next_lemma));
                     }
@@ -1311,6 +1311,7 @@ impl SeMiTONE {
         let undone = self.sat_solver.pop()?;
         let level = self.sat_solver.decision_level();
         self.lra_theory.cancel_until(level);
+        self.router.on_cancel_until(level);
         self.enum_theory.cancel_until(level);
         self.dl_theory.cancel_until(level);
         self.euf_theory.cancel_until(level);

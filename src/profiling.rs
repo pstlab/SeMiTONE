@@ -111,7 +111,7 @@ mod imp {
             let t_other = self.t_prop_total.saturating_sub(t_inner);
             format!(
                 "calls={} vars={vars} sat_c={} lra_b_c={} lra_chk_c={} dl_c={} enum_c={} | pivots={pivots} rows={rows} nnz={nnz} max_row={max_len} | prop_tot={:.2?} sat={:.2?} lra_b={:.2?} dl={:.2?} enum={:.2?} lra_chk={:.2?} analyze={:.2?} other={:.2?} add_cl={:.2?} cancel={:.2?}",
-                self.prop_calls, self.sat_conflicts, self.lra_bound_conflicts, self.lra_check_conflicts, self.dl_conflicts, self.enum_conflicts, self.t_sat_prop, self.t_lra_bound, self.t_dl, self.t_enum, self.t_lra_check, self.t_analyze, t_other, self.t_add_clause, self.t_cancel,
+                self.prop_calls, self.sat_conflicts, self.lra_bound_conflicts, self.lra_check_conflicts, self.dl_conflicts, self.enum_conflicts, self.t_prop_total, self.t_sat_prop, self.t_lra_bound, self.t_dl, self.t_enum, self.t_lra_check, self.t_analyze, t_other, self.t_add_clause, self.t_cancel,
             )
         }
     }
@@ -158,9 +158,9 @@ mod imp {
         #[inline(always)]
         pub(crate) fn stop_cancel(&mut self, _: Timer) {}
         #[inline(always)]
-        pub(crate) fn stop_prop_total(&mut self, t: Timer) {}
+        pub(crate) fn stop_prop_total(&mut self, _: Timer) {}
         #[inline(always)]
-        pub(crate) fn stop_add_clause(&mut self, t: Timer) {}
+        pub(crate) fn stop_add_clause(&mut self, _: Timer) {}
     }
 }
 
