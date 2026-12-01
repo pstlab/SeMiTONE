@@ -174,14 +174,19 @@ impl SeMiTONE {
     pub fn add_clause(&mut self, clause: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
         #[cfg(feature = "profiling")]
         let t = SmtProf::start();
-        let res = self.add_clause_inner(clause);
+        let res = self.sat_solver.add_clause(clause);
         #[cfg(feature = "profiling")]
         self.prof.stop_add_clause(t);
         res
     }
 
-    fn add_clause_inner(&mut self, clause: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
-        self.sat_solver.add_clause(clause)
+    pub fn add_learnt_clause(&mut self, clause: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
+        #[cfg(feature = "profiling")]
+        let t = SmtProf::start();
+        let res = self.sat_solver.add_learnt_clause(clause);
+        #[cfg(feature = "profiling")]
+        self.prof.stop_add_clause(t);
+        res
     }
 
     /// Adds multiple clauses. Stops at the first conflict.
@@ -222,28 +227,28 @@ impl SeMiTONE {
                         _ => clause.push(target_lit),
                     }
                 }
-                self.add_clause_inner(clause)
+                self.add_clause(clause)
             }
             (BoolExpr::Lt(e1, e2), true) | (BoolExpr::Ge(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, true);
-                self.add_clause_inner([lit])
+                self.add_clause([lit])
             }
             (BoolExpr::Le(e1, e2), true) | (BoolExpr::Gt(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, false);
-                self.add_clause_inner([lit])
+                self.add_clause([lit])
             }
             (BoolExpr::Ge(e1, e2), true) | (BoolExpr::Lt(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, false);
-                self.add_clause_inner([lit])
+                self.add_clause([lit])
             }
             (BoolExpr::Gt(e1, e2), true) | (BoolExpr::Le(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, true);
-                self.add_clause_inner([lit])
+                self.add_clause([lit])
             }
             _ => {
                 let lit = self.encode_bool(expr)?;
                 let target_lit = if polarity { lit } else { !lit };
-                self.add_clause_inner([target_lit])
+                self.add_clause([target_lit])
             }
         }
     }
@@ -963,7 +968,7 @@ impl SeMiTONE {
                 }
                 self.cancel_until(bt_level);
                 let mut cur_lemma = lemma;
-                while let Err((next_bt, next_lemma)) = self.add_clause(cur_lemma) {
+                while let Err((next_bt, next_lemma)) = self.add_learnt_clause(cur_lemma) {
                     if self.decision_level() == 0 || next_bt < init_level {
                         return Err((next_bt, next_lemma));
                     }
@@ -1729,7 +1734,7 @@ mod tests {
         // Simulate a resolver rho -> (b - a >= 10), incompatible with b - a <= 5
         let rho = solver.new_lit();
         let dl_cnstr = solver.track_expr(BoolExpr::DlGe(a, b, rug::Rational::from(10))).unwrap();
-        assert!(solver.add_clause_inner([!rho, dl_cnstr]).is_ok());
+        assert!(solver.add_clause([!rho, dl_cnstr]).is_ok());
         assert!(solver.propagate_inner().is_ok());
 
         // Level 1: decide(rho)
@@ -1747,7 +1752,7 @@ mod tests {
 
         // Backtrack and learn the lemma (as in backtrack_and_learn of chronoxide)
         solver.cancel_until(bt_level);
-        assert!(solver.add_clause_inner(lemma).is_ok());
+        assert!(solver.add_clause(lemma).is_ok());
         assert!(solver.propagate_inner().is_ok());
 
         // After learning the lemma and propagating at level 0, both dl_cnstr and rho must be false!
@@ -1765,7 +1770,7 @@ mod tests {
         // Level 1: decide r1, which imposes c - a <= 5
         let r1 = solver.new_lit();
         let c_ac = solver.track_expr(BoolExpr::DlLe(a, c, rug::Rational::from(5))).unwrap();
-        assert!(solver.add_clause_inner([!r1, c_ac]).is_ok());
+        assert!(solver.add_clause([!r1, c_ac]).is_ok());
         assert!(solver.decide(r1));
         assert!(solver.propagate_inner().is_ok());
 
@@ -1781,8 +1786,8 @@ mod tests {
         let r2 = solver.new_lit();
         let c_ab = solver.track_expr(BoolExpr::DlGe(a, b, rug::Rational::from(4))).unwrap();
         let c_bc = solver.track_expr(BoolExpr::DlGe(b, c, rug::Rational::from(4))).unwrap();
-        assert!(solver.add_clause_inner([!r2, c_ab]).is_ok());
-        assert!(solver.add_clause_inner([!r2, c_bc]).is_ok());
+        assert!(solver.add_clause([!r2, c_ab]).is_ok());
+        assert!(solver.add_clause([!r2, c_bc]).is_ok());
 
         assert!(solver.decide(r2));
         let err = solver.propagate_inner().expect_err("The DL cycle must cause a conflict at level 3");
@@ -1794,7 +1799,7 @@ mod tests {
         assert_eq!(lemma[0], !r2, "The first literal in the lemma must be the 1-UIP !r2");
 
         solver.cancel_until(bt_level);
-        assert!(solver.add_clause_inner(lemma).is_ok());
+        assert!(solver.add_clause(lemma).is_ok());
         assert_eq!(solver.get_lit_val_and_level(r2), Some((false, 1)), "!r2 must be propagated immediately at level 1");
     }
 }

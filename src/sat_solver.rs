@@ -47,6 +47,14 @@ pub(super) struct SatSolver {
     pub(super) trail_lim: Vec<usize>, // Indices in the trail where decisions were made
     level: Vec<Option<usize>>,        // Decision level for each variable
     user_scopes: Vec<(usize, usize)>, // Stack of user-defined scopes (start index in trail, decision level)
+
+    clause_mark: Vec<u8>,
+    analyze_stack: Vec<usize>,
+    lbd_seen: Vec<u32>,
+    lbd_stamp: u32,
+    num_learnts: usize,
+    learnts_since_reduce: usize,
+    reduce_interval: usize,
 }
 
 impl SatSolver {
@@ -63,6 +71,14 @@ impl SatSolver {
             trail_lim: Vec::new(),
             level: Vec::new(),
             user_scopes: Vec::new(),
+
+            clause_mark: Vec::new(),
+            analyze_stack: Vec::new(),
+            lbd_seen: Vec::new(),
+            lbd_stamp: 0,
+            num_learnts: 0,
+            learnts_since_reduce: 0,
+            reduce_interval: 2000,
         };
         sat.mk_var();
         sat.enqueue(Lit::TRUE, None);
@@ -79,6 +95,7 @@ impl SatSolver {
         self.reason.push(None);
         self.seen.push(false);
         self.level.push(None);
+        self.clause_mark.push(0);
         idx
     }
 
@@ -111,6 +128,7 @@ impl SatSolver {
             watch_list.retain(|w| w.clause < clauses_len);
         }
         self.clauses.truncate(clauses_len);
+        self.num_learnts = self.clauses.iter().filter(|c| c.learnt).count();
         Some(undone)
     }
 
@@ -204,6 +222,9 @@ impl SatSolver {
         self.analyze_toclear.clear();
 
         loop {
+            if p_lit.is_some() && self.clauses[confl].learnt && self.clauses[confl].lbd > 2 {
+                self.update_clause_lbd(confl);
+            }
             let clause_lits = if p_lit.is_none() { confl_lits } else { &self.clauses[confl].lits[1..] };
 
             for &q in clause_lits {
@@ -242,16 +263,16 @@ impl SatSolver {
 
         learnt[0] = !p_lit.unwrap();
 
+        let mut abstract_levels: u64 = 0;
+        for &lit in &learnt[1..] {
+            let lvl = self.level[lit.var()].unwrap_or(0);
+            abstract_levels |= 1u64 << (lvl & 63);
+        }
+
         let mut j = 1;
         for i in 1..learnt.len() {
             let var = learnt[i].var();
-            let mut redundant = false;
-
-            if let Some(reason_idx) = self.reason[var] {
-                redundant = self.clauses[reason_idx].lits[1..].iter().all(|lit| self.seen[lit.var()] || self.level(lit.var()).unwrap_or(0) == 0);
-            }
-
-            if !redundant {
+            if !self.lit_redundant(var, abstract_levels) {
                 learnt[j] = learnt[i];
                 j += 1;
             }
@@ -281,6 +302,64 @@ impl SatSolver {
 
         (bt_level.max(floor), learnt)
     }
+
+    fn lit_redundant(&mut self, var: BoolVar, abstract_levels: u64) -> bool {
+        let Some(reason_idx) = self.reason[var] else {
+            return false;
+        };
+        let top = self.analyze_toclear.len();
+        self.analyze_stack.clear();
+        self.analyze_stack.push(reason_idx);
+
+        while let Some(c_idx) = self.analyze_stack.pop() {
+            let len = self.clauses[c_idx].lits.len();
+            for i in 1..len {
+                let q_var = self.clauses[c_idx].lits[i].var();
+                let lvl = self.level[q_var].unwrap_or(0);
+                if !self.seen[q_var] && lvl > 0 {
+                    let level_ok = (abstract_levels & (1u64 << (lvl & 63))) != 0;
+                    if level_ok && let Some(q_reason) = self.reason[q_var] {
+                        self.seen[q_var] = true;
+                        self.analyze_toclear.push(q_var);
+                        self.analyze_stack.push(q_reason);
+                    } else {
+                        for &v in &self.analyze_toclear[top..] {
+                            self.seen[v] = false;
+                        }
+                        self.analyze_toclear.truncate(top);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn update_clause_lbd(&mut self, clause_idx: usize) {
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_seen.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let mut lbd = 0u32;
+        for &lit in &self.clauses[clause_idx].lits {
+            if let Some(lvl) = self.level[lit.var()]
+                && lvl > 0
+            {
+                if self.lbd_seen.len() <= lvl {
+                    self.lbd_seen.resize(lvl + 1, 0);
+                }
+                if self.lbd_seen[lvl] != self.lbd_stamp {
+                    self.lbd_seen[lvl] = self.lbd_stamp;
+                    lbd += 1;
+                }
+            }
+        }
+        if lbd > 0 && lbd < self.clauses[clause_idx].lbd {
+            self.clauses[clause_idx].lbd = lbd;
+        }
+    }
+
     fn enqueue(&mut self, lit: Lit, reason: Option<usize>) -> bool {
         trace!("Enqueue {}{}", lit, reason.map_or("".to_string(), |r| format!(" (reason: {})", r)));
         match self.lit_value(lit) {
@@ -297,25 +376,80 @@ impl SatSolver {
     }
 
     pub(super) fn add_clause(&mut self, lits: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
+        self.add_clause_internal(lits, false)
+    }
+
+    pub(super) fn add_learnt_clause(&mut self, lits: impl IntoIterator<Item = Lit>) -> Result<(), Conflict> {
+        self.add_clause_internal(lits, true)
+    }
+
+    #[inline]
+    fn lit_watch_key(&self, l: Lit) -> (u8, usize) {
+        let lvl = self.level[l.var()].unwrap_or(0);
+        match self.lit_value(l) {
+            Some(true) => (0u8, lvl),
+            None => (1, 0),
+            Some(false) => (2, usize::MAX - lvl),
+        }
+    }
+
+    fn compute_lbd(&mut self, lits: &[Lit]) -> u32 {
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_seen.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let mut lbd = 0u32;
+        for &lit in lits {
+            match self.level[lit.var()] {
+                Some(lvl) if lvl > 0 => {
+                    if self.lbd_seen.len() <= lvl {
+                        self.lbd_seen.resize(lvl + 1, 0);
+                    }
+                    if self.lbd_seen[lvl] != self.lbd_stamp {
+                        self.lbd_seen[lvl] = self.lbd_stamp;
+                        lbd += 1;
+                    }
+                }
+                Some(_) => {}
+                // Letterale asserting non ancora assegnato (es. lits[0] dopo backtrack):
+                // appartiene al livello di conflitto, distinto dai livelli di lits[1..].
+                None => lbd += 1,
+            }
+        }
+        lbd.max(1)
+    }
+
+    fn add_clause_internal(&mut self, lits: impl IntoIterator<Item = Lit>, learnt: bool) -> Result<(), Conflict> {
         let mut simplified_lits = Vec::new();
+        let mut tautology = false;
 
         for lit in lits {
             match self.lit_value(lit) {
-                Some(true) if self.level(lit.var()) == Some(0) => {
-                    return Ok(()); // Clause is already satisfied at level 0
+                Some(true) if self.level[lit.var()] == Some(0) => {
+                    tautology = true;
+                    break;
                 }
-                Some(false) if self.level(lit.var()) == Some(0) => {
-                    continue;
-                }
+                Some(false) if self.level[lit.var()] == Some(0) => continue,
                 _ => {
-                    if simplified_lits.contains(&!lit) {
-                        return Ok(()); // Clause is trivially satisfied (tautology)
+                    let bit = if lit.sign() { 2u8 } else { 1u8 };
+                    let m = self.clause_mark[lit.var()];
+                    if m == (bit ^ 3) {
+                        tautology = true;
+                        break;
                     }
-                    if !simplified_lits.contains(&lit) {
+                    if m == 0 {
+                        self.clause_mark[lit.var()] = bit;
                         simplified_lits.push(lit);
                     }
                 }
             }
+        }
+        for &l in &simplified_lits {
+            self.clause_mark[l.var()] = 0;
+        }
+        if tautology {
+            return Ok(());
         }
 
         match simplified_lits.len() {
@@ -323,7 +457,7 @@ impl SatSolver {
             1 => {
                 let floor = self.floor_level();
                 let lit = simplified_lits[0];
-                let lvl = self.level(lit.var()).unwrap_or(0);
+                let lvl = self.level[lit.var()].unwrap_or(0);
                 match self.lit_value(lit) {
                     Some(true) if lvl <= floor => return Ok(()),
                     Some(false) if lvl <= floor => return Err((floor, simplified_lits)),
@@ -336,14 +470,32 @@ impl SatSolver {
                 debug_assert!(enqueued);
             }
             _ => {
-                simplified_lits.sort_by_key(|&l| {
-                    let lvl = self.level(l.var()).unwrap_or(0);
-                    match self.lit_value(l) {
-                        Some(true) => (0u8, lvl),
-                        None => (1, 0),
-                        Some(false) => (2, usize::MAX - lvl),
+                // Selezione lineare dei 2 migliori watch in posizioni 0 e 1.
+                let mut best0 = 0usize;
+                let mut key0 = self.lit_watch_key(simplified_lits[0]);
+                let mut best1 = 1usize;
+                let mut key1 = self.lit_watch_key(simplified_lits[1]);
+                if key1 < key0 {
+                    mem::swap(&mut best0, &mut best1);
+                    mem::swap(&mut key0, &mut key1);
+                }
+                for i in 2..simplified_lits.len() {
+                    let k = self.lit_watch_key(simplified_lits[i]);
+                    if k < key0 {
+                        best1 = best0;
+                        key1 = key0;
+                        best0 = i;
+                        key0 = k;
+                    } else if k < key1 {
+                        best1 = i;
+                        key1 = k;
                     }
-                });
+                }
+                simplified_lits.swap(0, best0);
+                if best1 == 0 {
+                    best1 = best0;
+                }
+                simplified_lits.swap(1, best1);
 
                 let first = simplified_lits[0];
                 let second = simplified_lits[1];
@@ -354,19 +506,30 @@ impl SatSolver {
 
                 let is_unit = self.lit_value(first).is_none() && self.lit_value(second) == Some(false);
                 if is_unit {
-                    let assert_level = self.level(second.var()).unwrap_or(0).max(self.floor_level());
+                    let assert_level = self.level[second.var()].unwrap_or(0).max(self.floor_level());
                     if self.decision_level() > assert_level {
                         return Err((assert_level, simplified_lits));
                     }
                 }
 
+                let lbd = if learnt { self.compute_lbd(&simplified_lits) } else { 0 };
+
+                if learnt && self.learnts_since_reduce >= self.reduce_interval {
+                    self.reduce_db();
+                }
+
                 let clause_index = self.clauses.len();
-                let clause = Clause::new(simplified_lits);
+                let clause = Clause { lits: simplified_lits, learnt, lbd };
                 trace!("Adding clause {}: {}", clause_index, clause);
 
                 self.watches[clause.lits[0].index()].push(Watcher { clause: clause_index, blocker: clause.lits[1] });
                 self.watches[clause.lits[1].index()].push(Watcher { clause: clause_index, blocker: clause.lits[0] });
                 self.clauses.push(clause);
+
+                if learnt {
+                    self.num_learnts += 1;
+                    self.learnts_since_reduce += 1;
+                }
 
                 if is_unit {
                     let enqueued = self.enqueue(first, Some(clause_index));
@@ -440,6 +603,81 @@ impl SatSolver {
         retracted
     }
 
+    pub(super) fn reduce_db(&mut self) -> usize {
+        self.learnts_since_reduce = 0;
+        self.reduce_interval += 300;
+
+        let old_len = self.clauses.len();
+        let mut locked = vec![false; old_len];
+        for &lit in &self.trail {
+            if let Some(r) = self.reason[lit.var()] {
+                locked[r] = true;
+            }
+        }
+
+        let mut candidates: Vec<usize> = self.clauses.iter().enumerate().filter_map(|(idx, c)| (c.learnt && !locked[idx] && c.lbd > 2 && c.lits.len() > 2).then_some(idx)).collect();
+
+        if candidates.len() < 2 {
+            return 0;
+        }
+
+        // Sort by quality: prefer clauses with low LBD, shorter length, and more recent (higher index).
+        // Delete the worse half.
+        candidates.sort_unstable_by_key(|&idx| (self.clauses[idx].lbd, self.clauses[idx].lits.len(), std::cmp::Reverse(idx)));
+
+        let mut delete = vec![false; old_len];
+        let to_delete = &candidates[candidates.len() / 2..];
+        for &idx in to_delete {
+            delete[idx] = true;
+        }
+        let num_deleted = to_delete.len();
+
+        let mut remap = vec![None; old_len];
+        let mut new_clauses = Vec::with_capacity(old_len - num_deleted);
+        for (old_idx, clause) in mem::take(&mut self.clauses).into_iter().enumerate() {
+            if !delete[old_idx] {
+                remap[old_idx] = Some(new_clauses.len());
+                new_clauses.push(clause);
+            }
+        }
+        self.clauses = new_clauses;
+        self.num_learnts -= num_deleted;
+
+        for r in &mut self.reason {
+            if let Some(old_idx) = *r {
+                *r = Some(remap[old_idx].expect("locked reason clause must not be deleted"));
+            }
+        }
+
+        for wl in &mut self.watches {
+            wl.retain_mut(|w| {
+                if let Some(new_idx) = remap[w.clause] {
+                    w.clause = new_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        if !self.user_scopes.is_empty() {
+            let mut prefix = Vec::with_capacity(old_len + 1);
+            let mut acc = 0usize;
+            prefix.push(0);
+            for m in &remap {
+                if m.is_some() {
+                    acc += 1;
+                }
+                prefix.push(acc);
+            }
+            for (_, scope_clauses_len) in &mut self.user_scopes {
+                *scope_clauses_len = prefix[*scope_clauses_len];
+            }
+        }
+
+        num_deleted
+    }
+
     /// Simplifies the clauses in the solver.
     pub(super) fn simplify_db(&mut self) -> bool {
         assert_eq!(self.decision_level(), 0, "simplify_db should only be called at decision level 0");
@@ -455,6 +693,7 @@ impl SatSolver {
         let mut clauses = mem::take(&mut self.clauses);
         clauses.retain_mut(|c| !c.simplify(self));
         self.clauses = clauses;
+        self.num_learnts = self.clauses.iter().filter(|c| c.learnt).count();
 
         for w in self.watches.iter_mut() {
             w.clear();
@@ -538,13 +777,11 @@ impl fmt::Display for Lit {
 
 pub(super) struct Clause {
     lits: Vec<Lit>, // List of literals in the clause
+    learnt: bool,   // True if this clause was learned during conflict analysis
+    lbd: u32,       // Literal Block Distance (LBD) score for the clause, used for clause deletion heuristics
 }
 
 impl Clause {
-    fn new(lits: Vec<Lit>) -> Self {
-        Clause { lits }
-    }
-
     /// Simplifies the clause by removing literals that are already satisfied or falsified at decision level 0.
     /// Returns true if the clause is satisfied, false otherwise.
     fn simplify(&mut self, sat: &SatSolver) -> bool {
