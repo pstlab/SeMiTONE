@@ -424,8 +424,8 @@ impl SatSolver {
                     }
                 }
                 Some(_) => {}
-                // Letterale asserting non ancora assegnato (es. lits[0] dopo backtrack):
-                // appartiene al livello di conflitto, distinto dai livelli di lits[1..].
+                // Asserting literal not yet assigned (e.g., lits[0] after backtrack):
+                // belongs to the conflict level, distinct from the levels of lits[1..].
                 None => lbd += 1,
             }
         }
@@ -482,7 +482,7 @@ impl SatSolver {
                 debug_assert!(enqueued);
             }
             _ => {
-                // Selezione lineare dei 2 migliori watch in posizioni 0 e 1.
+                // Linear selection of the 2 best watches at positions 0 and 1.
                 let mut best0 = 0usize;
                 let mut key0 = self.lit_watch_key(simplified_lits[0]);
                 let mut best1 = 1usize;
@@ -491,8 +491,8 @@ impl SatSolver {
                     mem::swap(&mut best0, &mut best1);
                     mem::swap(&mut key0, &mut key1);
                 }
-                for i in 2..simplified_lits.len() {
-                    let k = self.lit_watch_key(simplified_lits[i]);
+                for (i, &lit) in simplified_lits.iter().enumerate().skip(2) {
+                    let k = self.lit_watch_key(lit);
                     if k < key0 {
                         best1 = best0;
                         key1 = key0;

@@ -5,16 +5,17 @@ use std::{fmt, time::Duration};
 mod timer {
     use std::time::{Duration, Instant};
 
-    pub(crate) type Span = Instant;
+    #[derive(Clone, Copy)]
+    pub(crate) struct Span(Instant);
 
     #[inline(always)]
     pub(crate) fn start() -> Span {
-        Instant::now()
+        Span(Instant::now())
     }
 
     #[inline(always)]
     pub(crate) fn record(dst: &mut Duration, span: Span) {
-        *dst += span.elapsed();
+        *dst += span.0.elapsed();
     }
 }
 
@@ -22,10 +23,13 @@ mod timer {
 mod timer {
     use std::time::Duration;
 
-    pub(crate) type Span = ();
+    #[derive(Clone, Copy)]
+    pub(crate) struct Span;
 
     #[inline(always)]
-    pub(crate) fn start() -> Span {}
+    pub(crate) fn start() -> Span {
+        Span
+    }
 
     #[inline(always)]
     pub(crate) fn record(_dst: &mut Duration, _span: Span) {}
