@@ -1,6 +1,6 @@
 [package]
 name = "semitone"
-version = "0.0.45"
+version = "0.0.46"
 authors = ["Riccardo De Benedictis"]
 edition = "2024"
 description = "SeMiTONE is a Satisfiability Modulo TheOries NEtwork, allowing the creation of variables and constraints in different underlying theories."
@@ -19,6 +19,7 @@ required-features = ["parser"]
 
 [features]
 default = []
+dl = []
 profiling = []
 solver = []
 parser = [

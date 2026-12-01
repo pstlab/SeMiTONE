@@ -10,6 +10,7 @@
 //! search themselves with [`SeMiTONE::decide`] and [`SeMiTONE::cancel_until`],
 //! or enable the optional `solver` feature for the built-in search loop.
 
+mod arith_router;
 pub mod ast;
 mod dl_theory;
 mod enum_theory;
@@ -28,6 +29,7 @@ pub mod solver;
 #[cfg(feature = "profiling")]
 use crate::profiling::{SmtProf, TheoryKind};
 use crate::{
+    arith_router::{ArithRouter, IneqFlags, RouteResult},
     ast::{ArithExpr, BoolExpr, EnumExpr, EufExpr, Expr},
     dl_theory::DlTheory,
     enum_theory::EnumTheory,
@@ -52,6 +54,7 @@ use tracing::trace;
 pub struct SeMiTONE {
     registry: ProxyRegistry,
     sat_solver: SatSolver,
+    router: ArithRouter,
     lra_theory: LraTheory,
     enum_theory: EnumTheory,
     dl_theory: DlTheory,
@@ -73,6 +76,7 @@ impl SeMiTONE {
         Self {
             registry: ProxyRegistry::new(),
             sat_solver: SatSolver::new(),
+            router: ArithRouter::new(),
             lra_theory: LraTheory::new(),
             enum_theory: EnumTheory::new(),
             dl_theory: DlTheory::new(),
@@ -480,6 +484,20 @@ impl SeMiTONE {
     fn mk_ineq(&mut self, e1: &ArithExpr, e2: &ArithExpr, is_upper_bound: bool, strict: bool) -> Lit {
         let (vars, const_term) = self.diff(e1, e2);
 
+        if !vars.is_empty() {
+            match self.router.try_as_dl(&mut self.dl_theory, &self.lra_theory, &vars, &const_term, IneqFlags { is_upper_bound, strict, is_level0: self.sat_solver.decision_level() == 0 }) {
+                RouteResult::Const(lit) => return lit,
+                RouteResult::Dl(from, to, bound) => {
+                    let lit = self.get_or_create_proxy(TheoryConstraint::DlLeq(from, to, bound.clone()));
+                    self.router.on_dl_proxy(lit, from, to, bound);
+                    return lit;
+                }
+                RouteResult::Lra => {
+                    self.router.mark_lra_vars(&vars);
+                }
+            }
+        }
+
         match vars.len() {
             0 => {
                 let is_sat = if is_upper_bound { if strict { const_term.is_negative() } else { !const_term.is_positive() } } else { if strict { const_term.is_positive() } else { !const_term.is_negative() } };
@@ -791,6 +809,9 @@ impl SeMiTONE {
             self.prof.on_sat_conflict();
             return Err((bt_level.max(base_level), conflict));
         }
+        if let Err(lemma) = self.router.flush_pending_to_lra(&self.sat_solver, &mut self.lra_theory) {
+            return Err(self.sat_solver.analyze_conflict(&lemma));
+        }
 
         while self.notified_len < self.sat_solver.trail.len() {
             let lit = self.sat_solver.trail[self.notified_len];
@@ -831,7 +852,7 @@ impl SeMiTONE {
                     }
                     (TheoryConstraint::EnumEq(var, val), false) => self.enum_theory.set_eq(Some(lit), *var, *val),
                     (TheoryConstraint::EnumEq(var, val), true) => self.enum_theory.set_neq(Some(lit), *var, *val),
-                    (TheoryConstraint::DlLeq(from, to, bound), false) => self.dl_theory.assert_edge(*from, *to, bound.clone(), lit),
+                    (TheoryConstraint::DlLeq(from, to, bound), false) => self.dl_theory.assert_edge(*from, *to, bound.clone(), lit).and_then(|c| self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit).map(|m| c || m)),
                     (TheoryConstraint::DlLeq(from, to, bound), true) => {
                         let rat_part = bound.rational_part().clone();
                         let neg_rat = match rat_part {
@@ -843,7 +864,7 @@ impl SeMiTONE {
                         let neg_inf = -bound.infinitesimal_part().clone() - rug::Rational::from(1);
                         let neg_bound = InfRational::new(neg_rat, neg_inf);
 
-                        self.dl_theory.assert_edge(*to, *from, neg_bound, lit)
+                        self.dl_theory.assert_edge(*to, *from, neg_bound, lit).and_then(|c| self.router.mirror_dl_to_lra(&mut self.lra_theory, *from, *to, bound, lit).map(|m| c || m))
                     }
                     (TheoryConstraint::EufEq(t1, t2), false) => {
                         self.euf_theory.merge(*t1, *t2, Some(lit));
@@ -1172,7 +1193,7 @@ impl SeMiTONE {
         match expr.as_ref() {
             ArithExpr::Const(c) => Some(InfRational::new(Rational::Finite(c.clone()), rug::Rational::from(0))),
             ArithExpr::IntVar(v) => Some(self.lra_theory.value(*v).clone()),
-            ArithExpr::RealVar(v) => Some(self.lra_theory.value(*v).clone()),
+            ArithExpr::RealVar(v) => Some(self.router.get_real_val(*v, &self.lra_theory, &self.dl_theory)),
             ArithExpr::Add(terms) => {
                 let mut sum = InfRational::new(Rational::Finite(rug::Rational::from(0)), rug::Rational::from(0));
                 for term in terms {
@@ -1193,7 +1214,7 @@ impl SeMiTONE {
                 Some((val.clone(), val))
             }
             ArithExpr::IntVar(v) => Some((self.lra_theory.lb(*v).clone(), self.lra_theory.ub(*v).clone())),
-            ArithExpr::RealVar(v) => Some((self.lra_theory.lb(*v).clone(), self.lra_theory.ub(*v).clone())),
+            ArithExpr::RealVar(v) => Some(self.router.get_real_bounds(*v, &self.lra_theory, &self.dl_theory)),
             ArithExpr::Add(terms) => {
                 let mut sum_lb = InfRational::new(Rational::Finite(rug::Rational::from(0)), rug::Rational::from(0));
                 let mut sum_ub = sum_lb.clone();
