@@ -58,7 +58,6 @@ pub struct SeMiTONE {
     dl_theory: DlTheory,
     euf_theory: EufTheory,
     notified_len: usize,
-    assumption_level: usize,
     prof: SmtProf,
 }
 
@@ -80,8 +79,6 @@ impl SeMiTONE {
             dl_theory: DlTheory::new(),
             euf_theory: EufTheory::new(),
             notified_len: 0,
-            assumption_level: 0,
-
             prof: SmtProf::default(),
         }
     }
@@ -1098,8 +1095,9 @@ impl SeMiTONE {
         self.sat_solver.decision_level()
     }
 
+    /// Sets the current internal decision level to `level`.
     pub fn set_assumption_level(&mut self, level: usize) {
-        self.assumption_level = level;
+        self.sat_solver.set_assumption_level(level);
     }
 
     /// Cancels all decisions and theory updates at levels deeper than `level`.
@@ -1116,7 +1114,6 @@ impl SeMiTONE {
         self.dl_theory.cancel_until(level);
         self.euf_theory.cancel_until(level);
         self.notified_len = self.sat_solver.trail.len();
-        self.assumption_level = self.assumption_level.min(level);
         self.prof.stop_cancel(t0);
         retracted
     }

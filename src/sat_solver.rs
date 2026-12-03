@@ -56,6 +56,7 @@ pub(super) struct SatSolver {
     learnts_since_reduce: usize,
     reduce_interval: usize,
 
+    assumption_level: usize,
     db_reductions: usize,
     clauses_deleted: usize,
     learnt_added: usize,
@@ -86,6 +87,7 @@ impl SatSolver {
             learnts_since_reduce: 0,
             reduce_interval: 2000,
 
+            assumption_level: 0,
             db_reductions: 0,
             clauses_deleted: 0,
             learnt_added: 0,
@@ -347,31 +349,6 @@ impl SatSolver {
         true
     }
 
-    fn update_clause_lbd(&mut self, clause_idx: usize) {
-        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
-        if self.lbd_stamp == 0 {
-            self.lbd_seen.fill(0);
-            self.lbd_stamp = 1;
-        }
-        let mut lbd = 0u32;
-        for &lit in &self.clauses[clause_idx].lits {
-            if let Some(lvl) = self.level[lit.var()]
-                && lvl > 0
-            {
-                if self.lbd_seen.len() <= lvl {
-                    self.lbd_seen.resize(lvl + 1, 0);
-                }
-                if self.lbd_seen[lvl] != self.lbd_stamp {
-                    self.lbd_seen[lvl] = self.lbd_stamp;
-                    lbd += 1;
-                }
-            }
-        }
-        if lbd > 0 && lbd < self.clauses[clause_idx].lbd {
-            self.clauses[clause_idx].lbd = lbd;
-        }
-    }
-
     fn enqueue(&mut self, lit: Lit, reason: Option<usize>) -> bool {
         trace!("Enqueue {}{}", lit, reason.map_or("".to_string(), |r| format!(" (reason: {})", r)));
         match self.lit_value(lit) {
@@ -405,16 +382,25 @@ impl SatSolver {
         }
     }
 
-    fn compute_lbd(&mut self, lits: &[Lit]) -> u32 {
+    pub(super) fn set_assumption_level(&mut self, level: usize) {
+        self.assumption_level = level.min(self.decision_level());
+    }
+
+    fn update_clause_lbd(&mut self, clause_idx: usize) {
         self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
         if self.lbd_stamp == 0 {
             self.lbd_seen.fill(0);
             self.lbd_stamp = 1;
         }
         let mut lbd = 0u32;
-        for &lit in lits {
-            match self.level[lit.var()] {
-                Some(lvl) if lvl > 0 => {
+        let mut has_assumption = false;
+        for &lit in &self.clauses[clause_idx].lits {
+            if let Some(lvl) = self.level[lit.var()]
+                && lvl > 0
+            {
+                if lvl <= self.assumption_level {
+                    has_assumption = true;
+                } else {
                     if self.lbd_seen.len() <= lvl {
                         self.lbd_seen.resize(lvl + 1, 0);
                     }
@@ -423,11 +409,44 @@ impl SatSolver {
                         lbd += 1;
                     }
                 }
+            }
+        }
+        if has_assumption {
+            lbd += 1;
+        }
+        if lbd > 0 && lbd < self.clauses[clause_idx].lbd {
+            self.clauses[clause_idx].lbd = lbd;
+        }
+    }
+
+    fn compute_lbd(&mut self, lits: &[Lit]) -> u32 {
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_seen.fill(0);
+            self.lbd_stamp = 1;
+        }
+        let mut lbd = 0u32;
+        let mut has_assumption = false;
+        for &lit in lits {
+            match self.level[lit.var()] {
+                Some(lvl) if lvl > self.assumption_level => {
+                    if self.lbd_seen.len() <= lvl {
+                        self.lbd_seen.resize(lvl + 1, 0);
+                    }
+                    if self.lbd_seen[lvl] != self.lbd_stamp {
+                        self.lbd_seen[lvl] = self.lbd_stamp;
+                        lbd += 1;
+                    }
+                }
+                Some(lvl) if lvl > 0 => {
+                    has_assumption = true;
+                }
                 Some(_) => {}
-                // Asserting literal not yet assigned (e.g., lits[0] after backtrack):
-                // belongs to the conflict level, distinct from the levels of lits[1..].
                 None => lbd += 1,
             }
+        }
+        if has_assumption {
+            lbd += 1;
         }
         lbd.max(1)
     }
@@ -616,6 +635,7 @@ impl SatSolver {
             }
         }
         self.prop_q.retain(|l| self.assigns[l.var()] == Some(!l.sign()));
+        self.assumption_level = self.assumption_level.min(level);
         retracted
     }
 
