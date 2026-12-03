@@ -27,7 +27,7 @@ pub mod solver;
 use crate::{
     arith_router::{ArithRouter, IneqFlags, RouteResult},
     ast::{ArithExpr, BoolExpr, EnumExpr, EufExpr, Expr},
-    dl_theory::DlTheory,
+    dl_theory::{DlTheory, ShortestPaths},
     enum_theory::EnumTheory,
     euf_theory::EufTheory,
     lra_theory::{ArithVar, LraTheory, SparseRow, tighten_int_bound},
@@ -942,6 +942,125 @@ impl SeMiTONE {
         self.probe_implied(assumptions).map(|opt| opt.is_some())
     }
 
+    /// Builds an asserting theory-explanation clause `[implied, !a_1, ..., !a_k]`,
+    /// omitting level-0 antecedents and placing the highest-level false literal at index 1.
+    fn build_explanation_clause(&self, implied: Lit, antecedents: &[Lit]) -> Vec<Lit> {
+        let mut clause = Vec::with_capacity(antecedents.len() + 1);
+        clause.push(implied);
+        for &ant in antecedents {
+            if self.get_lit_val_and_level(ant) == Some((true, 0)) {
+                continue;
+            }
+            let neg = !ant;
+            if !clause.contains(&neg) {
+                clause.push(neg);
+            }
+        }
+        if clause.len() > 2
+            && let Some((max_idx, _)) = clause[1..].iter().enumerate().max_by_key(|&(_, &l)| self.get_lit_level(l).unwrap_or(0))
+        {
+            clause.swap(1, max_idx + 1);
+        }
+        clause
+    }
+
+    /// Collects theory-implied explanation clauses from LRA (1D bounds) and DL (transitive paths)
+    /// triggered by updates since `lra_cursor` / `dl_cursor`.
+    fn collect_probe_theory_implications(&self, dl_cursor: &mut usize, lra_cursor: &mut usize, theory_deduced: &FxHashSet<Lit>) -> Vec<Vec<Lit>> {
+        let mut clauses = Vec::new();
+        let mut seen: FxHashSet<BoolVar> = FxHashSet::default();
+
+        // 1. Unary LRA bound propagation (per ArithVar, including slacks).
+        let touched_lra = self.lra_theory.touched_vars_since(*lra_cursor);
+        *lra_cursor = self.lra_theory.bound_trail_len();
+        for var in touched_lra {
+            let (lb_guard, lb) = &self.lra_theory.lbs[var];
+            let (ub_guard, ub) = &self.lra_theory.ubs[var];
+            for &(bvar, is_ub, ref bound) in self.registry.lra_proxies(var) {
+                let lit = Lit::new(bvar, false);
+                if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
+                    continue;
+                }
+                let deduced = if is_ub {
+                    if lb > bound {
+                        Some((!lit, *lb_guard))
+                    } else if ub <= bound {
+                        Some((lit, *ub_guard))
+                    } else {
+                        None
+                    }
+                } else if ub < bound {
+                    Some((!lit, *ub_guard))
+                } else if lb >= bound {
+                    Some((lit, *lb_guard))
+                } else {
+                    None
+                };
+                if let Some((implied, guard)) = deduced {
+                    seen.insert(bvar);
+                    let ants = guard.into_iter().collect::<Vec<_>>();
+                    clauses.push(self.build_explanation_clause(implied, &ants));
+                }
+            }
+        }
+
+        // 2. Transitive DL propagation centered on newly asserted edges (a -> b, w_ab).
+        let new_edges = self.dl_theory.new_edges_since(*dl_cursor);
+        if !new_edges.is_empty() {
+            let zero = InfRational::zero();
+            let mut rev_cache: FxHashMap<DlVar, ShortestPaths> = FxHashMap::default();
+            let mut fwd_cache: FxHashMap<DlVar, ShortestPaths> = FxHashMap::default();
+            let mut path_lits = Vec::new();
+
+            for entry in new_edges {
+                // Edges deduced by this probe cannot tighten any shortest path.
+                if theory_deduced.contains(&entry.literal) {
+                    continue;
+                }
+                let rev = rev_cache.entry(entry.from).or_insert_with(|| self.dl_theory.exact_distances_with_parents(entry.from, true));
+                let fwd = fwd_cache.entry(entry.to).or_insert_with(|| self.dl_theory.exact_distances_with_parents(entry.to, false));
+
+                for (u_idx, (fwd_u, rev_u)) in fwd.dists.iter().zip(rev.dists.iter()).enumerate() {
+                    let u = DlVar(u_idx);
+                    let fwd_u_fin = matches!(fwd_u.rational_part(), Rational::Finite(_));
+                    let rev_u_fin = matches!(rev_u.rational_part(), Rational::Finite(_));
+                    if !fwd_u_fin && !rev_u_fin {
+                        continue;
+                    }
+
+                    for &(bvar, v, ref w) in self.registry.dl_proxies_from(u) {
+                        let lit = Lit::new(bvar, false);
+                        if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
+                            continue;
+                        }
+                        // Implied FALSE: negative cycle v ~> a -> b ~> u -> v.
+                        if fwd_u_fin && matches!(rev.dists[v].rational_part(), Rational::Finite(_)) && rev.dists[v].clone() + entry.weight.clone() + fwd_u.clone() + w.clone() < zero {
+                            seen.insert(bvar);
+                            path_lits.clear();
+                            rev.collect_path_lits(v, &mut path_lits);
+                            path_lits.push(entry.literal);
+                            fwd.collect_path_lits(u, &mut path_lits);
+                            clauses.push(self.build_explanation_clause(!lit, &path_lits));
+                            continue;
+                        }
+                        // Implied TRUE: shortest path u ~> a -> b ~> v has weight <= w.
+                        if rev_u_fin && matches!(fwd.dists[v].rational_part(), Rational::Finite(_)) && rev_u.clone() + entry.weight.clone() + fwd.dists[v].clone() <= *w {
+                            seen.insert(bvar);
+                            path_lits.clear();
+                            rev.collect_path_lits(u, &mut path_lits);
+                            path_lits.push(entry.literal);
+                            fwd.collect_path_lits(v, &mut path_lits);
+                            clauses.push(self.build_explanation_clause(lit, &path_lits));
+                        }
+                    }
+                }
+            }
+            *dl_cursor = self.dl_theory.history_len();
+        }
+
+        clauses
+    }
+
     /// Probes the current branch with `assumptions`.
     ///
     /// Returns:
@@ -953,6 +1072,7 @@ impl SeMiTONE {
         let init_level = self.decision_level();
         let mut dl_cursor = self.dl_theory.history_len();
         let mut lra_cursor = self.lra_theory.bound_trail_len();
+        let mut theory_deduced: FxHashSet<Lit> = FxHashSet::default();
 
         'probe_loop: loop {
             if let Err((bt_level, lemma)) = self.propagate() {
@@ -960,6 +1080,7 @@ impl SeMiTONE {
                     return Err((bt_level, lemma));
                 }
                 self.cancel_until(bt_level);
+                theory_deduced.clear();
                 dl_cursor = dl_cursor.min(self.dl_theory.history_len());
                 lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
 
@@ -992,12 +1113,35 @@ impl SeMiTONE {
                 }
             }
 
-            // All assumptions are true and propagated: run unary (LRA) and transitive (DL) theory propagation.
-            let deduced = self.collect_probe_theory_implications(&mut dl_cursor, &mut lra_cursor);
-            if !deduced.is_empty() {
-                for lit in deduced {
-                    if self.get_lit_val(lit).is_none() {
-                        self.decide(lit);
+            // All assumptions hold and are propagated: enqueue LRA/DL theory implications via learnt clauses.
+            let deduced_clauses = self.collect_probe_theory_implications(&mut dl_cursor, &mut lra_cursor, &theory_deduced);
+            if !deduced_clauses.is_empty() {
+                for clause in deduced_clauses {
+                    let implied_lit = clause[0];
+                    if self.get_lit_val(implied_lit) == Some(true) {
+                        continue;
+                    }
+                    theory_deduced.insert(implied_lit);
+                    if let Err((bt_level, lemma)) = self.add_learnt_clause(clause) {
+                        if self.decision_level() == 0 || bt_level < init_level {
+                            return Err((bt_level, lemma));
+                        }
+                        self.cancel_until(bt_level);
+                        theory_deduced.clear();
+                        dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                        lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
+
+                        let mut cur_lemma = lemma;
+                        while let Err((next_bt, next_lemma)) = self.add_learnt_clause(cur_lemma) {
+                            if self.decision_level() == 0 || next_bt < init_level {
+                                return Err((next_bt, next_lemma));
+                            }
+                            self.cancel_until(next_bt);
+                            dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                            lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
+                            cur_lemma = next_lemma;
+                        }
+                        continue 'probe_loop;
                     }
                 }
                 continue 'probe_loop;
@@ -1006,89 +1150,6 @@ impl SeMiTONE {
             let implied = if self.decision_level() > init_level { self.cancel_until(init_level) } else { Vec::new() };
             return Ok(Some(implied));
         }
-    }
-
-    fn collect_probe_theory_implications(&self, dl_cursor: &mut usize, lra_cursor: &mut usize) -> Vec<Lit> {
-        let mut deduced = Vec::new();
-        let mut seen: FxHashSet<BoolVar> = FxHashSet::default();
-
-        // 1. Unary LRA propagation (same ArithVar, including slack variables)
-        let touched_lra = self.lra_theory.touched_vars_since(*lra_cursor);
-        *lra_cursor = self.lra_theory.bound_trail_len();
-        for var in touched_lra {
-            let lb = self.lra_theory.lb(var);
-            let ub = self.lra_theory.ub(var);
-            for &(bvar, is_ub, ref bound) in self.registry.lra_proxies(var) {
-                let lit = Lit::new(bvar, false);
-                if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
-                    continue;
-                }
-                let implied = if is_ub {
-                    if lb > bound {
-                        Some(!lit)
-                    } else if ub <= bound {
-                        Some(lit)
-                    } else {
-                        None
-                    }
-                } else if ub < bound {
-                    Some(!lit)
-                } else if lb >= bound {
-                    Some(lit)
-                } else {
-                    None
-                };
-                if let Some(l) = implied {
-                    seen.insert(bvar);
-                    deduced.push(l);
-                }
-            }
-        }
-
-        // 2. Transitive DL propagation centered on new edges (a -> b, w_ab)
-        let new_edges = self.dl_theory.new_edges_since(*dl_cursor);
-        if !new_edges.is_empty() {
-            let zero = InfRational::zero();
-            let mut rev_cache: FxHashMap<DlVar, Vec<InfRational>> = FxHashMap::default();
-            let mut fwd_cache: FxHashMap<DlVar, Vec<InfRational>> = FxHashMap::default();
-
-            for &(a, b, ref w_ab) in new_edges {
-                let rev = rev_cache.entry(a).or_insert_with(|| self.dl_theory.exact_distances_from(a, true));
-                let fwd = fwd_cache.entry(b).or_insert_with(|| self.dl_theory.exact_distances_from(b, false));
-
-                for (u_idx, (fwd_u, rev_u)) in fwd.iter().zip(rev.iter()).enumerate() {
-                    let u = DlVar(u_idx);
-                    let fwd_u_fin = matches!(fwd_u.rational_part(), Rational::Finite(_));
-                    let rev_u_fin = matches!(rev_u.rational_part(), Rational::Finite(_));
-                    if !fwd_u_fin && !rev_u_fin {
-                        continue;
-                    }
-
-                    for &(bvar, v, ref w) in self.registry.dl_proxies_from(u) {
-                        let lit = Lit::new(bvar, false);
-                        if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
-                            continue;
-                        }
-                        if fwd_u_fin && matches!(rev[v].rational_part(), Rational::Finite(_)) {
-                            if rev[v].clone() + w_ab.clone() + fwd_u.clone() + w.clone() < zero {
-                                seen.insert(bvar);
-                                deduced.push(!lit);
-                                continue;
-                            }
-                        }
-                        if rev_u_fin && matches!(fwd[v].rational_part(), Rational::Finite(_)) {
-                            if rev_u.clone() + w_ab.clone() + fwd[v].clone() <= *w {
-                                seen.insert(bvar);
-                                deduced.push(lit);
-                            }
-                        }
-                    }
-                }
-            }
-            *dl_cursor = self.dl_theory.history_len();
-        }
-
-        deduced
     }
 
     /// Returns the decision level at which the literal was assigned, if any.

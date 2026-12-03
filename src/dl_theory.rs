@@ -37,11 +37,34 @@ struct DlEdge {
     literal: Lit,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct DlHistoryEntry {
+    pub(super) from: DlVar,
+    pub(super) to: DlVar,
+    pub(super) weight: InfRational,
+    pub(super) literal: Lit,
+}
+
+pub(super) struct ShortestPaths {
+    pub(super) dists: Vec<InfRational>,
+    pub(super) parents: Vec<Option<(DlVar, Lit)>>,
+}
+
+impl ShortestPaths {
+    /// Appends all edge literals along the shortest path between `node` and the SPFA source.
+    pub(super) fn collect_path_lits(&self, mut node: DlVar, out: &mut Vec<Lit>) {
+        while let Some((next, lit)) = self.parents[node] {
+            out.push(lit);
+            node = next;
+        }
+    }
+}
+
 pub(super) struct DlTheory {
     graph: Vec<Vec<DlEdge>>,
     rev_graph: Vec<Vec<DlEdge>>,
 
-    history: Vec<(DlVar, DlVar, InfRational)>,
+    history: Vec<DlHistoryEntry>,
     trail_lim: Vec<usize>,
 
     distances: Vec<InfRational>,
@@ -115,9 +138,10 @@ impl DlTheory {
         dists[to].clone()
     }
 
-    pub(super) fn exact_distances_from(&self, source: DlVar, use_rev_graph: bool) -> Vec<InfRational> {
+    pub(super) fn exact_distances_with_parents(&self, source: DlVar, use_rev_graph: bool) -> ShortestPaths {
         let n = self.graph.len();
         let mut dists = vec![InfRational::from(Rational::PositiveInf); n];
+        let mut parents = vec![None; n];
         let mut in_queue = vec![false; n];
         let mut queue = VecDeque::with_capacity(n);
 
@@ -136,6 +160,7 @@ impl DlTheory {
 
                 if relaxed < dists[v] {
                     dists[v] = relaxed;
+                    parents[v] = Some((u, edge.literal));
                     if !in_queue[v] {
                         queue.push_back(v);
                         in_queue[v] = true;
@@ -144,7 +169,11 @@ impl DlTheory {
             }
         }
 
-        dists
+        ShortestPaths { dists, parents }
+    }
+
+    fn exact_distances_from(&self, source: DlVar, use_rev_graph: bool) -> Vec<InfRational> {
+        self.exact_distances_with_parents(source, use_rev_graph).dists
     }
 
     pub(super) fn push(&mut self) {
@@ -155,9 +184,9 @@ impl DlTheory {
         if level < self.trail_lim.len() {
             let target_len = self.trail_lim[level];
             while self.history.len() > target_len {
-                let (from, to, _) = self.history.pop().unwrap();
-                self.graph[from].pop();
-                self.rev_graph[to].pop();
+                let entry = self.history.pop().unwrap();
+                self.graph[entry.from].pop();
+                self.rev_graph[entry.to].pop();
             }
             self.trail_lim.truncate(level);
         }
@@ -167,7 +196,7 @@ impl DlTheory {
         self.graph[from].push(DlEdge { to, weight: weight.clone(), literal });
         self.rev_graph[to].push(DlEdge { to: from, weight: weight.clone(), literal });
 
-        self.history.push((from, to, weight.clone()));
+        self.history.push(DlHistoryEntry { from, to, weight: weight.clone(), literal });
 
         self.check_negative_cycle(from, to, weight, literal)
     }
@@ -220,7 +249,7 @@ impl DlTheory {
         self.history.len()
     }
 
-    pub(super) fn new_edges_since(&self, start: usize) -> &[(DlVar, DlVar, InfRational)] {
+    pub(super) fn new_edges_since(&self, start: usize) -> &[DlHistoryEntry] {
         &self.history[start..]
     }
 
