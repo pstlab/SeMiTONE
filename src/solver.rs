@@ -20,10 +20,18 @@ impl Solver {
     }
 
     pub fn check_sat(&mut self) -> Option<bool> {
+        let floor = self.smt.user_scopes_len();
+        if self.smt.decision_level() > floor {
+            self.smt.cancel_until(floor);
+        }
         self.heuristic.sync_with_solver(&self.smt.sat_solver);
         loop {
             if let Err((bt_level, lemma)) = self.smt.propagate() {
-                for lit in self.smt.cancel_until(bt_level) {
+                if self.smt.decision_level() <= floor {
+                    return Some(false);
+                }
+                let target = bt_level.max(floor);
+                for lit in self.smt.cancel_until(target) {
                     self.heuristic.save_phase(lit.var(), lit.sign());
                     self.heuristic.insert_unassigned(lit.var());
                 }
@@ -34,7 +42,7 @@ impl Solver {
 
                 self.heuristic.decay_activities();
 
-                if !self.add_learned_clause(&lemma) {
+                if !self.add_learned_clause(lemma) {
                     return Some(false);
                 }
                 continue;
@@ -44,7 +52,8 @@ impl Solver {
                 self.smt.decide(Lit::new(var, polarity));
             } else if let Err((bt_level, lemma)) = self.smt.check_ints() {
                 self.heuristic.sync_with_solver(&self.smt.sat_solver);
-                for lit in self.smt.cancel_until(bt_level) {
+                let target = bt_level.max(floor);
+                for lit in self.smt.cancel_until(target) {
                     self.heuristic.save_phase(lit.var(), lit.sign());
                     self.heuristic.insert_unassigned(lit.var());
                 }
@@ -55,7 +64,7 @@ impl Solver {
 
                 self.heuristic.decay_activities();
 
-                if !self.add_learned_clause(&lemma) {
+                if !self.add_learned_clause(lemma) {
                     return Some(false);
                 }
             } else {
@@ -64,15 +73,17 @@ impl Solver {
         }
     }
 
-    fn add_learned_clause(&mut self, lemma: &[Lit]) -> bool {
+    fn add_learned_clause(&mut self, mut lemma: Vec<Lit>) -> bool {
+        let floor = self.smt.user_scopes_len();
         loop {
-            match self.smt.add_clause(lemma.iter().copied()) {
+            match self.smt.add_learnt_clause(lemma.iter().copied()) {
                 Ok(()) => return true,
-                Err((bt_level, _)) if self.smt.decision_level() > bt_level => {
+                Err((bt_level, next_lemma)) if bt_level >= floor && self.smt.decision_level() > bt_level => {
                     for lit in self.smt.cancel_until(bt_level) {
                         self.heuristic.save_phase(lit.var(), lit.sign());
                         self.heuristic.insert_unassigned(lit.var());
                     }
+                    lemma = next_lemma;
                 }
                 Err(_) => return false,
             }
@@ -106,13 +117,14 @@ impl BranchingHeuristics {
     }
 
     fn sync_with_solver(&mut self, sat_solver: &crate::sat_solver::SatSolver) {
-        let known_vars = self.activities.len();
         let current_num_vars = sat_solver.num_vars();
         self.activities.resize(current_num_vars, 0.0);
         self.indices.resize(current_num_vars, usize::MAX);
         self.phases.resize(current_num_vars, self.default_phase);
-        for var in sat_solver.vars().skip(known_vars) {
-            self.insert_unassigned(var);
+        for var in sat_solver.vars() {
+            if sat_solver.value(var).is_none() {
+                self.insert_unassigned(var);
+            }
         }
     }
 
@@ -238,7 +250,7 @@ mod tests {
     };
 
     #[test]
-    fn test_heuristic_sync_adds_only_new_variables() {
+    fn test_heuristic_sync_requeues_unassigned_and_skips_assigned() {
         let mut sat = crate::sat_solver::SatSolver::new();
         let first = sat.mk_var();
         let mut heuristic = BranchingHeuristics::new(0.95, true);
@@ -246,12 +258,18 @@ mod tests {
         heuristic.sync_with_solver(&sat);
         assert!(heuristic.heap.contains(&first));
         let removed = heuristic.pick_branching_literal(|_| true).unwrap().0;
+        sat.push_decision();
+        assert!(sat.enqueue_decision(Lit::new(removed, false)));
 
         let second = sat.mk_var();
         heuristic.sync_with_solver(&sat);
         heuristic.sync_with_solver(&sat);
         assert!(!heuristic.heap.contains(&removed));
         assert_eq!(heuristic.heap.iter().filter(|&&var| var == second).count(), 1);
+
+        sat.cancel_until(0);
+        heuristic.sync_with_solver(&sat);
+        assert!(heuristic.heap.contains(&removed));
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub enum BoolExpr {
     And(Vec<BoolExpr>),
     /// Logical disjunction.
     Or(Vec<BoolExpr>),
+    /// Logical implication (`lhs => rhs`).
+    Implies(Box<BoolExpr>, Box<BoolExpr>),
     /// Strict arithmetic comparison.
     Lt(ArithExpr, ArithExpr),
     /// Non-strict arithmetic comparison.
@@ -89,6 +91,11 @@ impl BoolExpr {
     /// Builds an equality constraint between two Boolean formulas.
     pub fn eq(&self, other: &BoolExpr) -> BoolExpr {
         BoolExpr::Eq(Box::new(Expr::Bool(self.clone())), Box::new(Expr::Bool(other.clone())))
+    }
+
+    /// Builds a logical implication `self => other`.
+    pub fn implies(&self, other: impl AsRef<BoolExpr>) -> BoolExpr {
+        BoolExpr::Implies(Box::new(self.clone()), Box::new(other.as_ref().clone()))
     }
 }
 
@@ -195,6 +202,7 @@ impl fmt::Display for BoolExpr {
                 let es_str: Vec<String> = es.iter().map(|e| format!("{}", e)).collect();
                 write!(f, "({})", es_str.join(" ∨ "))
             }
+            BoolExpr::Implies(lhs, rhs) => write!(f, "({} ⇒ {})", lhs, rhs),
             BoolExpr::Lt(a1, a2) => write!(f, "{} < {}", a1, a2),
             BoolExpr::Le(a1, a2) => write!(f, "{} ≤ {}", a1, a2),
             BoolExpr::Ge(a1, a2) => write!(f, "{} ≥ {}", a1, a2),

@@ -36,7 +36,7 @@ pub struct SmtParser<'a> {
     purified_bool_vars: Vec<(EufExpr, BoolExpr)>,
     purified_arith_vars: Vec<(EufExpr, ArithExpr)>,
     is_unsat: bool,
-    unsat_scopes: Vec<bool>,
+    scopes: Vec<(bool, usize, usize)>,
     last_check_sat: Option<bool>,
     writer: &'a mut dyn Write,
 }
@@ -56,7 +56,7 @@ impl<'a> SmtParser<'a> {
             purified_bool_vars: Vec::new(),
             purified_arith_vars: Vec::new(),
             is_unsat: false,
-            unsat_scopes: Vec::new(),
+            scopes: Vec::new(),
             last_check_sat: None,
             writer,
         }
@@ -157,6 +157,7 @@ impl<'a> SmtParser<'a> {
                     self.write_error(&message);
                     return;
                 }
+                self.reset_search_state();
                 let bool_expr = self.translate_bool_term(&term);
                 self.last_check_sat = None;
                 if self.solver.smt.assert(&bool_expr).is_err() {
@@ -219,10 +220,11 @@ impl<'a> SmtParser<'a> {
                 writeln!(self.writer, ")").unwrap();
             }
             concrete::Command::Push { level } => {
+                self.reset_search_state();
                 let n = level.to_usize().unwrap_or_else(|| panic!("push level too large for usize: {}", level));
                 for _ in 0..n {
                     self.solver.smt.push();
-                    self.unsat_scopes.push(self.is_unsat);
+                    self.scopes.push((self.is_unsat, self.purified_bool_vars.len(), self.purified_arith_vars.len()));
                 }
                 self.last_check_sat = None;
             }
@@ -230,7 +232,13 @@ impl<'a> SmtParser<'a> {
                 let n = level.to_usize().unwrap_or_else(|| panic!("pop level too large for usize: {}", level));
                 for _ in 0..n {
                     self.solver.smt.pop();
-                    self.is_unsat = self.unsat_scopes.pop().unwrap_or(false);
+                    if let Some((was_unsat, bool_len, arith_len)) = self.scopes.pop() {
+                        self.is_unsat = was_unsat;
+                        self.purified_bool_vars.truncate(bool_len);
+                        self.purified_arith_vars.truncate(arith_len);
+                    } else {
+                        self.is_unsat = false;
+                    }
                 }
                 self.last_check_sat = None;
             }
@@ -238,8 +246,11 @@ impl<'a> SmtParser<'a> {
         }
     }
 
-    fn write_error(&mut self, message: &str) {
-        writeln!(self.writer, "(error \"{}\")", message.replace('"', "'")).unwrap();
+    fn reset_search_state(&mut self) {
+        let floor = self.solver.smt.user_scopes_len();
+        if self.solver.smt.decision_level() > floor {
+            self.solver.smt.cancel_until(floor);
+        }
     }
 
     fn sort_name(&self, sort: &concrete::Sort) -> Result<String, String> {
@@ -292,11 +303,12 @@ impl<'a> SmtParser<'a> {
                         Ok("Bool".to_string())
                     }
                     "=>" => {
-                        if arguments.len() != 2 {
-                            return Err("=> expects exactly two arguments".to_string());
+                        if arguments.len() < 2 {
+                            return Err("=> expects at least two arguments".to_string());
                         }
-                        self.validate_bool_term(&arguments[0])?;
-                        self.validate_bool_term(&arguments[1])?;
+                        for argument in arguments {
+                            self.validate_bool_term(argument)?;
+                        }
                         Ok("Bool".to_string())
                     }
                     "<=" | ">=" | "<" | ">" => {
@@ -419,7 +431,10 @@ impl<'a> SmtParser<'a> {
                     "and" => BoolExpr::And(arguments.iter().map(|a| self.translate_bool_term(a)).collect()),
                     "or" => BoolExpr::Or(arguments.iter().map(|a| self.translate_bool_term(a)).collect()),
                     "not" => !(self.translate_bool_term(&arguments[0])),
-                    "=>" => !self.translate_bool_term(&arguments[0]) | self.translate_bool_term(&arguments[1]),
+                    "=>" => {
+                        let translated: Vec<BoolExpr> = arguments.iter().map(|a| self.translate_bool_term(a)).collect();
+                        translated.into_iter().rev().reduce(|rhs, lhs| lhs.implies(rhs)).expect("=> expects at least two arguments")
+                    }
                     "<=" => self.translate_arith_term(&arguments[0]).le(self.translate_arith_term(&arguments[1])),
                     ">=" => self.translate_arith_term(&arguments[0]).ge(self.translate_arith_term(&arguments[1])),
                     "<" => self.translate_arith_term(&arguments[0]).lt(self.translate_arith_term(&arguments[1])),
@@ -639,7 +654,7 @@ impl<'a> SmtParser<'a> {
         } else if self.is_euf_term(term) {
             Expr::Euf(self.translate_euf_term(term))
         } else {
-            panic!("Termine misto o sconosciuto non identificabile")
+            panic!("Unknown or mixed term")
         }
     }
 
@@ -667,7 +682,7 @@ impl<'a> SmtParser<'a> {
             }
             concrete::Term::Application { qual_identifier, .. } => {
                 let op = Self::symbol_of_qual_identifier(qual_identifier);
-                matches!(op, "+" | "-" | "*" | "/" | "to_real")
+                matches!(op, "+" | "-" | "*" | "/" | "div" | "mod" | "to_real")
             }
             _ => false,
         }
@@ -685,6 +700,10 @@ impl<'a> SmtParser<'a> {
             }
             _ => false,
         }
+    }
+
+    fn write_error(&mut self, message: &str) {
+        writeln!(self.writer, "(error \"{}\")", message.replace('"', "'")).unwrap();
     }
 }
 
@@ -1100,5 +1119,60 @@ mod tests {
             (check-sat)
         ";
         assert_eq!(run_smt_script(script).trim(), "unsat", "The complex mixed system should be unsatisfiable");
+    }
+
+    #[test]
+    fn test_nary_right_associative_implies() {
+        // Right-associative: (=> false false false) == false => (false => false) == true (sat).
+        // Left-associative would evaluate to (false => false) => false == false (unsat).
+        let script = "
+            (set-logic QF_UF)
+            (assert (=> false false false))
+            (check-sat)
+        ";
+        assert_eq!(run_smt_script(script).trim(), "sat");
+    }
+
+    #[test]
+    fn test_assert_after_sat_model_does_not_falsely_report_unsat() {
+        let output = run_smt_script(
+            "\
+            (set-logic QF_UF)
+            (declare-fun p () Bool)
+            (declare-fun q () Bool)
+            (assert (or p q))
+            (check-sat)
+            (assert (not p))
+            (check-sat)
+        ",
+        );
+        let lines: Vec<&str> = output.trim().lines().collect();
+        assert_eq!(lines, vec!["sat", "sat"]);
+    }
+
+    #[test]
+    fn test_pop_requeues_retracted_variables_for_branching() {
+        let output = run_smt_script(
+            "\
+            (set-logic QF_UF)
+            (declare-fun p () Bool)
+            (declare-fun q () Bool)
+            (assert (or p q))
+            (push 1)
+                (assert (not p))
+                (assert (not q))
+                (check-sat)
+            (pop 1)
+            (push 1)
+                (assert (not p))
+                (check-sat)
+            (pop 1)
+            (assert (not p))
+            (assert (not q))
+            (check-sat)
+        ",
+        );
+        let lines: Vec<&str> = output.trim().lines().collect();
+        assert_eq!(lines, vec!["unsat", "sat", "unsat"]);
     }
 }

@@ -206,51 +206,360 @@ impl SeMiTONE {
     /// imply theory feasibility; call [`SeMiTONE::propagate`] to process queued
     /// literals and detect theory conflicts.
     pub fn assert(&mut self, expr: impl AsRef<BoolExpr>) -> Result<(), Conflict> {
-        self.assert_internal(expr.as_ref(), true)
+        let mut prefix = Vec::new();
+        self.assert_guarded(&mut prefix, expr.as_ref(), true)
     }
 
-    fn assert_internal(&mut self, expr: &BoolExpr, polarity: bool) -> Result<(), Conflict> {
+    /// Adds a guarded implication `guard => expr` directly as clauses without
+    /// introducing Tseitin proxies for top-level connectives or equalities.
+    ///
+    /// Returns:
+    /// - `Ok(false)` if `guard` is already falsified (either prior to this call
+    ///   or immediately by level-0 / unit propagation during encoding),
+    /// - `Ok(true)` if `guard` remains open (call [`SeMiTONE::propagate`] or
+    ///   [`SeMiTONE::probe_implied`] for full theory consistency),
+    /// - `Err(conflict)` if clause addition triggers a conflict or requires backtracking.
+    pub fn assert_implies(&mut self, guard: Lit, expr: impl AsRef<BoolExpr>) -> Result<bool, Conflict> {
+        match self.get_lit_val_and_level(guard) {
+            Some((false, 0)) => return Ok(false),
+            Some((true, 0)) => {
+                let mut prefix = Vec::new();
+                self.assert_guarded(&mut prefix, expr.as_ref(), true)?;
+            }
+            _ => {
+                let mut prefix = vec![!guard];
+                self.assert_guarded(&mut prefix, expr.as_ref(), true)?;
+            }
+        }
+        Ok(self.get_lit_val(guard) != Some(false))
+    }
+
+    #[inline]
+    fn prefix_satisfied_at_level0(&self, prefix: &[Lit]) -> bool {
+        prefix.iter().any(|&l| self.get_lit_val_and_level(l) == Some((true, 0)))
+    }
+
+    /// Pushes `!lit` for each conjunct of `expr` (under `polarity`) into `prefix`.
+    /// Returns `Ok(false)` if any conjunct is already false at level 0.
+    fn push_negated_conjunction(&mut self, expr: &BoolExpr, polarity: bool, prefix: &mut Vec<Lit>) -> Result<bool, Conflict> {
         match (expr, polarity) {
-            (BoolExpr::Not(inner), _) => self.assert_internal(inner, !polarity),
+            (BoolExpr::Not(inner), _) => self.push_negated_conjunction(inner, !polarity, prefix),
+            (BoolExpr::True, true) | (BoolExpr::False, false) => Ok(true),
+            (BoolExpr::False, true) | (BoolExpr::True, false) => Ok(false),
             (BoolExpr::And(args), true) | (BoolExpr::Or(args), false) => {
                 for arg in args {
-                    self.assert_internal(arg, polarity)?;
+                    if !self.push_negated_conjunction(arg, polarity, prefix)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                let lit = self.encode_bool(expr)?;
+                let g = if polarity { lit } else { !lit };
+                match self.get_lit_val_and_level(g) {
+                    Some((false, 0)) => Ok(false),
+                    Some((true, 0)) => Ok(true),
+                    _ => {
+                        prefix.push(!g);
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_guarded(&mut self, prefix: &mut Vec<Lit>, expr: &BoolExpr, polarity: bool) -> Result<(), Conflict> {
+        if self.prefix_satisfied_at_level0(prefix) {
+            return Ok(());
+        }
+
+        match (expr, polarity) {
+            (BoolExpr::Not(inner), _) => self.assert_guarded(prefix, inner, !polarity),
+            (BoolExpr::True, true) | (BoolExpr::False, false) => Ok(()),
+            (BoolExpr::False, true) | (BoolExpr::True, false) => self.add_clause(prefix.iter().copied()),
+            (BoolExpr::Implies(lhs, rhs), true) => {
+                let saved = prefix.len();
+                let res = if self.push_negated_conjunction(lhs, true, prefix)? { self.assert_guarded(prefix, rhs, true) } else { Ok(()) };
+                prefix.truncate(saved);
+                res
+            }
+            (BoolExpr::Implies(lhs, rhs), false) => {
+                self.assert_guarded(prefix, lhs, true)?;
+                self.assert_guarded(prefix, rhs, false)
+            }
+            (BoolExpr::And(args), true) | (BoolExpr::Or(args), false) => {
+                for arg in args {
+                    self.assert_guarded(prefix, arg, polarity)?;
+                    if self.prefix_satisfied_at_level0(prefix) {
+                        break;
+                    }
                 }
                 Ok(())
             }
             (BoolExpr::Or(args), true) | (BoolExpr::And(args), false) => {
-                let mut clause = Vec::with_capacity(args.len());
+                let mut clause = Vec::with_capacity(prefix.len() + args.len());
+                clause.extend_from_slice(prefix);
                 for arg in args {
                     let lit = self.encode_bool(arg)?;
                     let target_lit = if polarity { lit } else { !lit };
-                    match self.get_lit_val_and_level(target_lit) {
-                        Some((true, 0)) => return Ok(()),
-                        Some((false, 0)) => continue,
-                        _ => clause.push(target_lit),
+                    if self.get_lit_val_and_level(target_lit) == Some((true, 0)) {
+                        return Ok(());
                     }
+                    clause.push(target_lit);
                 }
                 self.add_clause(clause)
             }
+            (BoolExpr::Eq(e1, e2), true) => self.assert_guarded_eq(prefix, e1, e2),
+            (BoolExpr::Eq(e1, e2), false) => self.assert_guarded_neq(prefix, e1, e2),
+            (BoolExpr::DlEq(from, to, b), true) => {
+                let le_lit = self.mk_dl_le(*from, *to, b.clone(), false);
+                let ge_lit = self.mk_dl_ge(*from, *to, b.clone(), false);
+                self.add_clause(prefix.iter().copied().chain([le_lit]))?;
+                self.add_clause(prefix.iter().copied().chain([ge_lit]))
+            }
+            (BoolExpr::DlEq(from, to, b), false) => {
+                let le_lit = self.mk_dl_le(*from, *to, b.clone(), false);
+                let ge_lit = self.mk_dl_ge(*from, *to, b.clone(), false);
+                self.add_clause(prefix.iter().copied().chain([!le_lit, !ge_lit]))
+            }
             (BoolExpr::Lt(e1, e2), true) | (BoolExpr::Ge(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, true);
-                self.add_clause([lit])
+                self.add_clause(prefix.iter().copied().chain([lit]))
             }
             (BoolExpr::Le(e1, e2), true) | (BoolExpr::Gt(e1, e2), false) => {
                 let lit = self.mk_le(e1, e2, false);
-                self.add_clause([lit])
+                self.add_clause(prefix.iter().copied().chain([lit]))
             }
             (BoolExpr::Ge(e1, e2), true) | (BoolExpr::Lt(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, false);
-                self.add_clause([lit])
+                self.add_clause(prefix.iter().copied().chain([lit]))
             }
             (BoolExpr::Gt(e1, e2), true) | (BoolExpr::Le(e1, e2), false) => {
                 let lit = self.mk_ge(e1, e2, true);
-                self.add_clause([lit])
+                self.add_clause(prefix.iter().copied().chain([lit]))
             }
             _ => {
                 let lit = self.encode_bool(expr)?;
                 let target_lit = if polarity { lit } else { !lit };
-                self.add_clause([target_lit])
+                self.add_clause(prefix.iter().copied().chain([target_lit]))
+            }
+        }
+    }
+
+    fn assert_guarded_eq(&mut self, prefix: &[Lit], expr1: &Expr, expr2: &Expr) -> Result<(), Conflict> {
+        match (expr1, expr2) {
+            (Expr::Arith(a1), Expr::Arith(a2)) => {
+                if a1 == a2 {
+                    return Ok(());
+                }
+                let le_lit = self.mk_le(a1, a2, false);
+                self.add_clause(prefix.iter().copied().chain([le_lit]))?;
+                if self.prefix_satisfied_at_level0(prefix) {
+                    return Ok(());
+                }
+                let ge_lit = self.mk_ge(a1, a2, false);
+                self.add_clause(prefix.iter().copied().chain([ge_lit]))
+            }
+            (Expr::Bool(b1), Expr::Bool(b2)) => {
+                let l1 = self.encode_bool(b1)?;
+                let l2 = self.encode_bool(b2)?;
+                if l1 == l2 {
+                    return Ok(());
+                }
+                if l1 == !l2 {
+                    return self.add_clause(prefix.iter().copied());
+                }
+                self.add_clause(prefix.iter().copied().chain([!l1, l2]))?;
+                self.add_clause(prefix.iter().copied().chain([l1, !l2]))
+            }
+            (Expr::Enum(e1), Expr::Enum(e2)) => self.assert_guarded_enum_eq(prefix, e1, e2),
+            (Expr::Euf(u1), Expr::Euf(u2)) => {
+                let (id1, id2) = (u1.node(), u2.node());
+                if id1 == id2 {
+                    return Ok(());
+                }
+                let (min_id, max_id) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+                let lit = self.get_or_create_proxy(TheoryConstraint::EufEq(min_id, max_id));
+                self.add_clause(prefix.iter().copied().chain([lit]))
+            }
+            _ => panic!("Type mismatch in Eq: cannot compare different domains.\nLeft: {:?}\nRight: {:?}", expr1, expr2),
+        }
+    }
+
+    fn assert_guarded_neq(&mut self, prefix: &[Lit], expr1: &Expr, expr2: &Expr) -> Result<(), Conflict> {
+        match (expr1, expr2) {
+            (Expr::Arith(a1), Expr::Arith(a2)) => {
+                if a1 == a2 {
+                    return self.add_clause(prefix.iter().copied());
+                }
+                let le_lit = self.mk_le(a1, a2, false);
+                let ge_lit = self.mk_ge(a1, a2, false);
+                self.add_clause(prefix.iter().copied().chain([!le_lit, !ge_lit]))
+            }
+            (Expr::Bool(b1), Expr::Bool(b2)) => {
+                let l1 = self.encode_bool(b1)?;
+                let l2 = self.encode_bool(b2)?;
+                if l1 == l2 {
+                    return self.add_clause(prefix.iter().copied());
+                }
+                if l1 == !l2 {
+                    return Ok(());
+                }
+                self.add_clause(prefix.iter().copied().chain([l1, l2]))?;
+                self.add_clause(prefix.iter().copied().chain([!l1, !l2]))
+            }
+            (Expr::Enum(e1), Expr::Enum(e2)) => match (e1, e2) {
+                (EnumExpr::Const(c1), EnumExpr::Const(c2)) => {
+                    if c1 == c2 {
+                        self.add_clause(prefix.iter().copied())
+                    } else {
+                        Ok(())
+                    }
+                }
+                (EnumExpr::Var(v), EnumExpr::Const(c)) | (EnumExpr::Const(c), EnumExpr::Var(v)) => {
+                    if !self.enum_theory.initial_domain(*v).contains(c) {
+                        return Ok(());
+                    }
+                    let p = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v, *c));
+                    self.add_clause(prefix.iter().copied().chain([!p]))
+                }
+                (EnumExpr::Var(v1), EnumExpr::Var(v2)) => {
+                    if v1 == v2 {
+                        return self.add_clause(prefix.iter().copied());
+                    }
+                    let mut common: Vec<usize> = self.enum_theory.initial_domain(*v1).intersection(self.enum_theory.initial_domain(*v2)).copied().collect();
+                    common.sort_unstable();
+                    for val in common {
+                        let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, val));
+                        let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, val));
+                        self.add_clause(prefix.iter().copied().chain([!p1, !p2]))?;
+                    }
+                    Ok(())
+                }
+            },
+            (Expr::Euf(u1), Expr::Euf(u2)) => {
+                let (id1, id2) = (u1.node(), u2.node());
+                if id1 == id2 {
+                    return self.add_clause(prefix.iter().copied());
+                }
+                let (min_id, max_id) = if id1 < id2 { (id1, id2) } else { (id2, id1) };
+                let lit = self.get_or_create_proxy(TheoryConstraint::EufEq(min_id, max_id));
+                self.add_clause(prefix.iter().copied().chain([!lit]))
+            }
+            _ => panic!("Type mismatch in Eq: cannot compare different domains.\nLeft: {:?}\nRight: {:?}", expr1, expr2),
+        }
+    }
+
+    fn assert_guarded_enum_eq(&mut self, prefix: &[Lit], e1: &EnumExpr, e2: &EnumExpr) -> Result<(), Conflict> {
+        match (e1, e2) {
+            (EnumExpr::Const(c1), EnumExpr::Const(c2)) => {
+                if c1 == c2 {
+                    Ok(())
+                } else {
+                    self.add_clause(prefix.iter().copied())
+                }
+            }
+            (EnumExpr::Var(v), EnumExpr::Const(c)) | (EnumExpr::Const(c), EnumExpr::Var(v)) => {
+                if !prefix.is_empty() && !self.enum_theory.initial_domain(*v).contains(c) {
+                    return self.add_clause(prefix.iter().copied());
+                }
+                let p = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v, *c));
+                self.add_clause(prefix.iter().copied().chain([p]))
+            }
+            (EnumExpr::Var(v1), EnumExpr::Var(v2)) => {
+                if v1 == v2 {
+                    return Ok(());
+                }
+
+                let mut d1: Vec<usize> = self.enum_theory.initial_domain(*v1).iter().copied().collect();
+                let mut d2: Vec<usize> = self.enum_theory.initial_domain(*v2).iter().copied().collect();
+                d1.sort_unstable();
+                d2.sort_unstable();
+
+                // Fast path when either variable is already pinned at level 0.
+                let pinned1 = d1.iter().copied().find(|&val| {
+                    let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, val));
+                    self.get_lit_val_and_level(p1) == Some((true, 0))
+                });
+                let pinned2 = d2.iter().copied().find(|&val| {
+                    let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, val));
+                    self.get_lit_val_and_level(p2) == Some((true, 0))
+                });
+                match (pinned1, pinned2) {
+                    (Some(c1), Some(c2)) => {
+                        return if c1 == c2 { Ok(()) } else { self.add_clause(prefix.iter().copied()) };
+                    }
+                    (Some(c1), None) => {
+                        return if d2.binary_search(&c1).is_ok() {
+                            let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, c1));
+                            self.add_clause(prefix.iter().copied().chain([p2]))
+                        } else {
+                            self.add_clause(prefix.iter().copied())
+                        };
+                    }
+                    (None, Some(c2)) => {
+                        return if d1.binary_search(&c2).is_ok() {
+                            let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, c2));
+                            self.add_clause(prefix.iter().copied().chain([p1]))
+                        } else {
+                            self.add_clause(prefix.iter().copied())
+                        };
+                    }
+                    (None, None) => {}
+                }
+
+                // Collect values in the intersection that are still alive at level 0.
+                let mut alive_common = Vec::new();
+                let (mut i, mut j) = (0, 0);
+                while i < d1.len() && j < d2.len() {
+                    match d1[i].cmp(&d2[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let val = d1[i];
+                            let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, val));
+                            let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, val));
+                            if self.get_lit_val_and_level(p1) != Some((false, 0)) && self.get_lit_val_and_level(p2) != Some((false, 0)) {
+                                alive_common.push((p1, p2));
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+
+                match alive_common.len() {
+                    0 => return self.add_clause(prefix.iter().copied()),
+                    1 => {
+                        let (p1, p2) = alive_common[0];
+                        self.add_clause(prefix.iter().copied().chain([p1]))?;
+                        return self.add_clause(prefix.iter().copied().chain([p2]));
+                    }
+                    _ => {}
+                }
+
+                // Direct arc-consistency encoding over d1 ∪ d2 with zero auxiliary variables.
+                let (mut i, mut j) = (0, 0);
+                while i < d1.len() || j < d2.len() {
+                    if i < d1.len() && (j == d2.len() || d1[i] < d2[j]) {
+                        let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, d1[i]));
+                        self.add_clause(prefix.iter().copied().chain([!p1]))?;
+                        i += 1;
+                    } else if j < d2.len() && (i == d1.len() || d2[j] < d1[i]) {
+                        let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, d2[j]));
+                        self.add_clause(prefix.iter().copied().chain([!p2]))?;
+                        j += 1;
+                    } else {
+                        let p1 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v1, d1[i]));
+                        let p2 = self.get_or_create_proxy(TheoryConstraint::EnumEq(*v2, d2[j]));
+                        self.add_clause(prefix.iter().copied().chain([!p1, p2]))?;
+                        self.add_clause(prefix.iter().copied().chain([p1, !p2]))?;
+                        i += 1;
+                        j += 1;
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -363,6 +672,30 @@ impl SeMiTONE {
                     }
                 }
             }
+
+            BoolExpr::Implies(lhs, rhs) => {
+                let l1 = self.encode_bool(lhs)?;
+                if self.get_lit_val_and_level(l1) == Some((false, 0)) {
+                    return Ok(Lit::TRUE);
+                }
+                let l2 = self.encode_bool(rhs)?;
+                if self.get_lit_val_and_level(l2) == Some((true, 0)) || l1 == l2 {
+                    return Ok(Lit::TRUE);
+                }
+                if self.get_lit_val_and_level(l1) == Some((true, 0)) {
+                    return Ok(l2);
+                }
+                if self.get_lit_val_and_level(l2) == Some((false, 0)) {
+                    return Ok(!l1);
+                }
+                if l1 == !l2 {
+                    return Ok(l2);
+                }
+                let proxy = self.new_lit();
+                self.add_clauses([vec![l1, proxy], vec![!l2, proxy], vec![!proxy, !l1, l2]])?;
+                Ok(proxy)
+            }
+
             BoolExpr::Lt(e1, e2) => Ok(self.mk_le(e1, e2, true)),
             BoolExpr::Le(e1, e2) => Ok(self.mk_le(e1, e2, false)),
             BoolExpr::Ge(e1, e2) => Ok(self.mk_ge(e1, e2, false)),
@@ -1216,6 +1549,14 @@ impl SeMiTONE {
                 }
                 result
             }
+            BoolExpr::Implies(lhs, rhs) => match self.get_bool_val(lhs) {
+                Some(false) => Some(true),
+                Some(true) => self.get_bool_val(rhs),
+                None => match self.get_bool_val(rhs) {
+                    Some(true) => Some(true),
+                    _ => None,
+                },
+            },
             BoolExpr::Lt(e1, e2) => {
                 let (lb1, ub1) = self.get_arith_bounds(e1)?;
                 let (lb2, ub2) = self.get_arith_bounds(e2)?;
@@ -2116,5 +2457,99 @@ mod tests {
         assert!(solver.propagate().is_ok());
         assert!(solver.decide(l_ca));
         assert!(solver.propagate().is_ok(), "l_bc ∧ l_ca must remain SAT once l_ab is retracted");
+    }
+
+    #[test]
+    fn test_implies_enum_eq_zero_proxies_and_arc_consistency() {
+        let mut solver = SeMiTONE::new();
+        let g = solver.new_bool();
+        let e1 = solver.new_enum([1, 2, 3, 4]);
+        let e2 = solver.new_enum([2, 3, 4, 5]);
+
+        let vars_before = solver.num_vars();
+        assert!(solver.assert(g.implies(e1.clone().eq(e2.clone()))).is_ok());
+        assert_eq!(solver.num_vars(), vars_before, "Implies on Enum Eq must not allocate Tseitin proxies");
+        assert!(solver.propagate().is_ok());
+
+        let g_lit = solver.track_expr(&g).unwrap();
+        let e1_eq_1 = solver.track_expr(e1.clone().eq(1)).unwrap();
+        let e1_eq_2 = solver.track_expr(e1.clone().eq(2)).unwrap();
+        let e2_eq_2 = solver.track_expr(e2.clone().eq(2)).unwrap();
+        let e2_eq_5 = solver.track_expr(e2.clone().eq(5)).unwrap();
+
+        assert!(solver.decide(g_lit));
+        assert!(solver.propagate().is_ok());
+        assert_eq!(solver.get_lit_val(e1_eq_1), Some(false));
+        assert_eq!(solver.get_lit_val(e2_eq_5), Some(false));
+
+        assert!(solver.decide(!e1_eq_2));
+        assert!(solver.propagate().is_ok());
+        assert_eq!(solver.get_lit_val(e2_eq_2), Some(false), "arc consistency must propagate e2 != 2 via BCP");
+    }
+
+    #[test]
+    fn test_assert_implies_returns_false_and_short_circuits_conjunction() {
+        let mut solver = SeMiTONE::new();
+        let e1 = solver.new_enum([1, 2]);
+        let e2 = solver.new_enum([3, 4]);
+        let x = solver.new_real();
+        let y = solver.new_real();
+        let g = solver.new_lit();
+
+        let vars_before = solver.num_vars();
+        // First conjunct kills `g` at level 0; second conjunct must be skipped without allocating DL/LRA proxies.
+        let kept = solver.assert_implies(g, e1.eq(e2) & x.eq(y)).unwrap();
+        assert!(!kept, "assert_implies must report false when guard is immediately falsified");
+        assert_eq!(solver.get_lit_val_and_level(g), Some((false, 0)));
+        assert_eq!(solver.num_vars(), vars_before, "short-circuit must avoid creating proxies for remaining conjuncts");
+    }
+
+    #[test]
+    fn test_implies_conjunctive_antecedent_and_negated_implies() {
+        let mut solver = SeMiTONE::new();
+        let a = solver.new_bool();
+        let b = solver.new_bool();
+        let x = solver.new_real();
+        let y = solver.new_real();
+
+        let _ = solver.track_expr(x.clone().le(y.clone())).unwrap();
+        let _ = solver.track_expr(x.clone().ge(y.clone())).unwrap();
+        let vars_before = solver.num_vars();
+
+        // (a ∧ b) => (x == y) must flatten the antecedent without creating an AND proxy.
+        assert!(solver.assert((&a & &b).implies(x.clone().eq(y.clone()))).is_ok());
+        assert_eq!(solver.num_vars(), vars_before);
+
+        // !(a => b)  <=>  a ∧ !b
+        let c = solver.new_bool();
+        let d = solver.new_bool();
+        assert!(solver.assert(!c.implies(&d)).is_ok());
+        assert!(solver.propagate().is_ok());
+        assert_eq!(solver.get_bool_val(&c), Some(true));
+        assert_eq!(solver.get_bool_val(&d), Some(false));
+    }
+
+    #[test]
+    fn test_implies_reified_and_get_bool_val() {
+        let mut solver = SeMiTONE::new();
+        let a = solver.new_bool();
+        let b = solver.new_bool();
+        let imp = a.implies(&b);
+
+        let imp_lit = solver.track_expr(&imp).unwrap();
+        let a_lit = solver.track_expr(&a).unwrap();
+        let b_lit = solver.track_expr(&b).unwrap();
+
+        assert!(solver.decide(!imp_lit));
+        assert!(solver.propagate().is_ok());
+        assert_eq!(solver.get_lit_val(a_lit), Some(true));
+        assert_eq!(solver.get_lit_val(b_lit), Some(false));
+        assert_eq!(solver.get_bool_val(&imp), Some(false));
+
+        solver.cancel_until(0);
+        assert!(solver.decide(!a_lit));
+        assert!(solver.propagate().is_ok());
+        assert_eq!(solver.get_lit_val(imp_lit), Some(true));
+        assert_eq!(solver.get_bool_val(&imp), Some(true));
     }
 }
