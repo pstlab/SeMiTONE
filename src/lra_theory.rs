@@ -454,6 +454,22 @@ impl LraTheory {
         }
     }
 
+    pub(super) fn bound_trail_len(&self) -> usize {
+        self.bound_trail.len()
+    }
+
+    pub(super) fn touched_vars_since(&self, start: usize) -> Vec<ArithVar> {
+        let mut vars: Vec<ArithVar> = self.bound_trail[start..]
+            .iter()
+            .map(|u| match u {
+                BoundUpdate::LowerBound { var, .. } | BoundUpdate::UpperBound { var, .. } => *var,
+            })
+            .collect();
+        vars.sort_unstable();
+        vars.dedup();
+        vars
+    }
+
     /// Checks if all integer variables have integer values.
     pub(super) fn check_ints(&self) -> Result<(), (ArithVar, InfRational)> {
         if let Some((var, val)) = self.ints.iter().enumerate().filter(|(_, is_int)| **is_int).find_map(|(var, _)| {

@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DlVar(usize);
+pub struct DlVar(pub(super) usize);
 
 impl<T> Index<DlVar> for Vec<T> {
     type Output = T;
@@ -41,7 +41,7 @@ pub(super) struct DlTheory {
     graph: Vec<Vec<DlEdge>>,
     rev_graph: Vec<Vec<DlEdge>>,
 
-    history: Vec<(DlVar, DlVar)>,
+    history: Vec<(DlVar, DlVar, InfRational)>,
     trail_lim: Vec<usize>,
 
     distances: Vec<InfRational>,
@@ -115,7 +115,7 @@ impl DlTheory {
         dists[to].clone()
     }
 
-    fn exact_distances_from(&self, source: DlVar, use_rev_graph: bool) -> Vec<InfRational> {
+    pub(super) fn exact_distances_from(&self, source: DlVar, use_rev_graph: bool) -> Vec<InfRational> {
         let n = self.graph.len();
         let mut dists = vec![InfRational::from(Rational::PositiveInf); n];
         let mut in_queue = vec![false; n];
@@ -155,7 +155,7 @@ impl DlTheory {
         if level < self.trail_lim.len() {
             let target_len = self.trail_lim[level];
             while self.history.len() > target_len {
-                let (from, to) = self.history.pop().unwrap();
+                let (from, to, _) = self.history.pop().unwrap();
                 self.graph[from].pop();
                 self.rev_graph[to].pop();
             }
@@ -167,7 +167,7 @@ impl DlTheory {
         self.graph[from].push(DlEdge { to, weight: weight.clone(), literal });
         self.rev_graph[to].push(DlEdge { to: from, weight: weight.clone(), literal });
 
-        self.history.push((from, to));
+        self.history.push((from, to, weight.clone()));
 
         self.check_negative_cycle(from, to, weight, literal)
     }
@@ -214,6 +214,14 @@ impl DlTheory {
 
         std::mem::swap(&mut self.distances, &mut self.spfa_dists);
         Ok(true)
+    }
+
+    pub(super) fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub(super) fn new_edges_since(&self, start: usize) -> &[(DlVar, DlVar, InfRational)] {
+        &self.history[start..]
     }
 
     fn extract_nogood(&self, conflict_node: DlVar) -> Vec<Lit> {

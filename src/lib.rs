@@ -40,7 +40,7 @@ pub use dl_theory::DlVar;
 pub use euf_theory::FuncId;
 pub use profiling::{SmtStats, TimingStats};
 use rug::Assign;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 pub use sat_solver::{BoolVar, Lit};
 use tracing::trace;
 
@@ -937,6 +937,11 @@ impl SeMiTONE {
         Ok(())
     }
 
+    /// Probes the current branch with a set of assumptions.
+    pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
+        self.probe_implied(assumptions).map(|opt| opt.is_some())
+    }
+
     /// Probes the current branch with `assumptions`.
     ///
     /// Returns:
@@ -946,18 +951,26 @@ impl SeMiTONE {
     /// - `Err((bt_level, lemma))` if a conflict forces backtracking below the entry level.
     pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
         let init_level = self.decision_level();
+        let mut dl_cursor = self.dl_theory.history_len();
+        let mut lra_cursor = self.lra_theory.bound_trail_len();
+
         'probe_loop: loop {
             if let Err((bt_level, lemma)) = self.propagate() {
                 if self.decision_level() == 0 || bt_level < init_level {
                     return Err((bt_level, lemma));
                 }
                 self.cancel_until(bt_level);
+                dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
+
                 let mut cur_lemma = lemma;
                 while let Err((next_bt, next_lemma)) = self.add_learnt_clause(cur_lemma) {
                     if self.decision_level() == 0 || next_bt < init_level {
                         return Err((next_bt, next_lemma));
                     }
                     self.cancel_until(next_bt);
+                    dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                    lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
                     cur_lemma = next_lemma;
                 }
                 continue 'probe_loop;
@@ -979,14 +992,103 @@ impl SeMiTONE {
                 }
             }
 
+            // All assumptions are true and propagated: run unary (LRA) and transitive (DL) theory propagation.
+            let deduced = self.collect_probe_theory_implications(&mut dl_cursor, &mut lra_cursor);
+            if !deduced.is_empty() {
+                for lit in deduced {
+                    if self.get_lit_val(lit).is_none() {
+                        self.decide(lit);
+                    }
+                }
+                continue 'probe_loop;
+            }
+
             let implied = if self.decision_level() > init_level { self.cancel_until(init_level) } else { Vec::new() };
             return Ok(Some(implied));
         }
     }
 
-    /// Probes the current branch with a set of assumptions.
-    pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
-        self.probe_implied(assumptions).map(|opt| opt.is_some())
+    fn collect_probe_theory_implications(&self, dl_cursor: &mut usize, lra_cursor: &mut usize) -> Vec<Lit> {
+        let mut deduced = Vec::new();
+        let mut seen: FxHashSet<BoolVar> = FxHashSet::default();
+
+        // 1. Unary LRA propagation (same ArithVar, including slack variables)
+        let touched_lra = self.lra_theory.touched_vars_since(*lra_cursor);
+        *lra_cursor = self.lra_theory.bound_trail_len();
+        for var in touched_lra {
+            let lb = self.lra_theory.lb(var);
+            let ub = self.lra_theory.ub(var);
+            for &(bvar, is_ub, ref bound) in self.registry.lra_proxies(var) {
+                let lit = Lit::new(bvar, false);
+                if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
+                    continue;
+                }
+                let implied = if is_ub {
+                    if lb > bound {
+                        Some(!lit)
+                    } else if ub <= bound {
+                        Some(lit)
+                    } else {
+                        None
+                    }
+                } else if ub < bound {
+                    Some(!lit)
+                } else if lb >= bound {
+                    Some(lit)
+                } else {
+                    None
+                };
+                if let Some(l) = implied {
+                    seen.insert(bvar);
+                    deduced.push(l);
+                }
+            }
+        }
+
+        // 2. Transitive DL propagation centered on new edges (a -> b, w_ab)
+        let new_edges = self.dl_theory.new_edges_since(*dl_cursor);
+        if !new_edges.is_empty() {
+            let zero = InfRational::zero();
+            let mut rev_cache: FxHashMap<DlVar, Vec<InfRational>> = FxHashMap::default();
+            let mut fwd_cache: FxHashMap<DlVar, Vec<InfRational>> = FxHashMap::default();
+
+            for &(a, b, ref w_ab) in new_edges {
+                let rev = rev_cache.entry(a).or_insert_with(|| self.dl_theory.exact_distances_from(a, true));
+                let fwd = fwd_cache.entry(b).or_insert_with(|| self.dl_theory.exact_distances_from(b, false));
+
+                for (u_idx, (fwd_u, rev_u)) in fwd.iter().zip(rev.iter()).enumerate() {
+                    let u = DlVar(u_idx);
+                    let fwd_u_fin = matches!(fwd_u.rational_part(), Rational::Finite(_));
+                    let rev_u_fin = matches!(rev_u.rational_part(), Rational::Finite(_));
+                    if !fwd_u_fin && !rev_u_fin {
+                        continue;
+                    }
+
+                    for &(bvar, v, ref w) in self.registry.dl_proxies_from(u) {
+                        let lit = Lit::new(bvar, false);
+                        if self.get_lit_val(lit).is_some() || seen.contains(&bvar) {
+                            continue;
+                        }
+                        if fwd_u_fin && matches!(rev[v].rational_part(), Rational::Finite(_)) {
+                            if rev[v].clone() + w_ab.clone() + fwd_u.clone() + w.clone() < zero {
+                                seen.insert(bvar);
+                                deduced.push(!lit);
+                                continue;
+                            }
+                        }
+                        if rev_u_fin && matches!(fwd[v].rational_part(), Rational::Finite(_)) {
+                            if rev_u.clone() + w_ab.clone() + fwd[v].clone() <= *w {
+                                seen.insert(bvar);
+                                deduced.push(lit);
+                            }
+                        }
+                    }
+                }
+            }
+            *dl_cursor = self.dl_theory.history_len();
+        }
+
+        deduced
     }
 
     /// Returns the decision level at which the literal was assigned, if any.
