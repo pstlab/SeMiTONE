@@ -1950,4 +1950,171 @@ mod tests {
         assert!(solver.add_clause(lemma).is_ok());
         assert_eq!(solver.get_lit_val_and_level(r2), Some((false, 1)), "!r2 must be propagated immediately at level 1");
     }
+
+    #[test]
+    fn test_probe_implied_lra_unary_bounds_and_sat_chaining() {
+        let mut solver = SeMiTONE::new();
+        let x = solver.new_real();
+        let y = solver.new_real();
+
+        // Force `x` and `y` onto LraTheory via a 2-variable linear sum (slack variable).
+        let sum_bound = solver.track_expr((x.clone() + y.clone()).le(100)).unwrap();
+        assert!(solver.add_clause([sum_bound]).is_ok());
+
+        let r1 = solver.new_lit();
+        let r2 = solver.new_lit();
+        let r3 = solver.new_lit();
+
+        let x_le_2 = solver.track_expr(x.clone().le(2)).unwrap();
+        let x_ge_5 = solver.track_expr(x.clone().ge(5)).unwrap();
+        let x_ge_8 = solver.track_expr(x.clone().ge(8)).unwrap();
+        let x_le_10 = solver.track_expr(x.clone().le(10)).unwrap();
+
+        // r1 => (x <= 2), r2 => (x >= 5), r3 => (x >= 8)
+        assert!(solver.add_clause([!r1, x_le_2]).is_ok());
+        assert!(solver.add_clause([!r2, x_ge_5]).is_ok());
+        assert!(solver.add_clause([!r3, x_ge_8]).is_ok());
+        assert!(solver.propagate().is_ok());
+
+        // Probing `r1` must simultaneously deduce !x_ge_5, !x_ge_8, x_le_10 and chain to !r2, !r3.
+        let implied = solver.probe_implied(&[r1]).expect("probe should not fail below level 0").expect("r1 must be consistent");
+        assert!(implied.contains(&!x_ge_5), "x <= 2 must falsify x >= 5");
+        assert!(implied.contains(&!x_ge_8), "x <= 2 must falsify x >= 8");
+        assert!(implied.contains(&x_le_10), "x <= 2 must entail x <= 10");
+        assert!(implied.contains(&!r2), "BCP must propagate !r2 from !x_ge_5");
+        assert!(implied.contains(&!r3), "BCP must propagate !r3 from !x_ge_8");
+
+        // Probe must leave the solver cleanly restored at level 0.
+        assert_eq!(solver.decision_level(), 0);
+        assert_eq!(solver.get_lit_val(r1), None);
+        assert_eq!(solver.get_lit_val(r2), None);
+        assert_eq!(solver.get_lit_val(r3), None);
+    }
+
+    #[test]
+    fn test_probe_implied_dl_transitive_interval_separation_and_entailment() {
+        let mut solver = SeMiTONE::new();
+        let s1 = solver.new_dl_var();
+        let e1 = solver.new_dl_var();
+        let s2 = solver.new_dl_var();
+        let e2 = solver.new_dl_var();
+
+        // Level-0 minimum durations: e1 - s1 >= 5 and e2 - s2 >= 5.
+        assert!(solver.assert(BoolExpr::DlGe(s1, e1, rug::Rational::from(5))).is_ok());
+        assert!(solver.assert(BoolExpr::DlGe(s2, e2, rug::Rational::from(5))).is_ok());
+
+        // r1 => (e1 <= s2), r2 => (e2 <= s1).
+        let r1 = solver.new_lit();
+        let r2 = solver.new_lit();
+        let e1_le_s2 = solver.track_expr(BoolExpr::DlLe(s2, e1, rug::Rational::from(0))).unwrap();
+        let e2_le_s1 = solver.track_expr(BoolExpr::DlLe(s1, e2, rug::Rational::from(0))).unwrap();
+        // Transitive entailment target: s1 <= s2 - 5 (i.e. s1 - s2 <= -5).
+        let s1_le_s2_minus_5 = solver.track_expr(BoolExpr::DlLe(s2, s1, rug::Rational::from(-5))).unwrap();
+
+        assert!(solver.add_clause([!r1, e1_le_s2]).is_ok());
+        assert!(solver.add_clause([!r2, e2_le_s1]).is_ok());
+        assert!(solver.propagate().is_ok());
+
+        let implied = solver.probe_implied(&[r1]).expect("probe should not fail below level 0").expect("r1 must be consistent");
+        assert!(implied.contains(&!e2_le_s1), "4-node DL cycle must falsify e2 <= s1");
+        assert!(implied.contains(&!r2), "BCP must deduce !r2 from !e2_le_s1");
+        assert!(implied.contains(&s1_le_s2_minus_5), "transitive DL path must entail s1 - s2 <= -5");
+        assert_eq!(solver.decision_level(), 0);
+    }
+
+    #[test]
+    fn test_probe_implied_dl_strict_inequality_boundary() {
+        let mut solver = SeMiTONE::new();
+        let a = solver.new_dl_var();
+        let b = solver.new_dl_var();
+        let c = solver.new_dl_var();
+
+        // Level-0: a <= b (i.e. a - b <= 0).
+        assert!(solver.assert(BoolExpr::DlLe(b, a, rug::Rational::from(0))).is_ok());
+
+        let b_le_c = solver.track_expr(BoolExpr::DlLe(c, b, rug::Rational::from(0))).unwrap();
+        let b_lt_c = solver.track_expr(BoolExpr::DlLt(c, b, rug::Rational::from(0))).unwrap();
+        let c_le_a = solver.track_expr(BoolExpr::DlLe(a, c, rug::Rational::from(0))).unwrap();
+        assert!(solver.propagate().is_ok());
+
+        // Non-strict `b <= c` allows a == b == c, so `c <= a` must NOT be falsified.
+        let implied_le = solver.probe_implied(&[b_le_c]).unwrap().expect("b <= c is consistent");
+        assert!(!implied_le.contains(&!c_le_a), "non-strict cycle of weight 0 must not falsify c <= a");
+
+        // Strict `b < c` creates an infinitesimal negative cycle with `a <= b` and `c <= a`.
+        let implied_lt = solver.probe_implied(&[b_lt_c]).unwrap().expect("b < c is consistent");
+        assert!(implied_lt.contains(&!c_le_a), "strict cycle of weight -eps must falsify c <= a");
+    }
+
+    #[test]
+    fn test_probe_implied_cascading_cross_theory_conflict_kills_assumption() {
+        let mut solver = SeMiTONE::new();
+        let s1 = solver.new_dl_var();
+        let e1 = solver.new_dl_var();
+        let s2 = solver.new_dl_var();
+        let e2 = solver.new_dl_var();
+        let x = solver.new_real();
+        let y = solver.new_real();
+
+        assert!(solver.assert(BoolExpr::DlGe(s1, e1, rug::Rational::from(5))).is_ok());
+        assert!(solver.assert(BoolExpr::DlGe(s2, e2, rug::Rational::from(5))).is_ok());
+
+        let r1 = solver.new_lit();
+        let r2 = solver.new_lit();
+        let r3 = solver.new_lit();
+
+        let e1_le_s2 = solver.track_expr(BoolExpr::DlLe(s2, e1, rug::Rational::from(0))).unwrap();
+        let e2_le_s1 = solver.track_expr(BoolExpr::DlLe(s1, e2, rug::Rational::from(0))).unwrap();
+        let sum_le_10 = solver.track_expr((x.clone() + y.clone()).le(10)).unwrap();
+        let x_ge_6 = solver.track_expr(x.clone().ge(6)).unwrap();
+        let y_ge_6 = solver.track_expr(y.clone().ge(6)).unwrap();
+
+        // r1 => (e1 <= s2) ∧ (x >= 6) ∧ (y >= 6)
+        // r2 => (e2 <= s1), r3 => (x + y <= 10), and (r2 ∨ r3).
+        // Probing r1: DL falsifies e2 <= s1 -> !r2 -> r3 -> Simplex conflict with x >= 6 ∧ y >= 6.
+        assert!(solver.add_clause([!r1, e1_le_s2]).is_ok());
+        assert!(solver.add_clause([!r1, x_ge_6]).is_ok());
+        assert!(solver.add_clause([!r1, y_ge_6]).is_ok());
+        assert!(solver.add_clause([!r2, e2_le_s1]).is_ok());
+        assert!(solver.add_clause([!r3, sum_le_10]).is_ok());
+        assert!(solver.add_clause([r2, r3]).is_ok());
+        assert!(solver.propagate().is_ok());
+
+        let res = solver.probe_implied(&[r1]).expect("conflict at level 1 should backtrack to level 0");
+        assert_eq!(res, None, "cascading DL -> SAT -> LRA conflict must refute r1");
+        assert_eq!(solver.decision_level(), 0);
+        assert_eq!(solver.get_lit_val_and_level(r1), Some((false, 0)), "!r1 must be learnt at level 0");
+    }
+
+    #[test]
+    fn test_probe_implied_explanation_clause_is_sound_across_backtrack() {
+        let mut solver = SeMiTONE::new();
+        let a = solver.new_dl_var();
+        let b = solver.new_dl_var();
+        let c = solver.new_dl_var();
+
+        // a -> b (5), b -> c (3), c -> a (-10) are pairwise SAT but jointly UNSAT.
+        let l_ab = solver.track_expr(BoolExpr::DlLe(a, b, rug::Rational::from(5))).unwrap();
+        let l_bc = solver.track_expr(BoolExpr::DlLe(b, c, rug::Rational::from(3))).unwrap();
+        let l_ca = solver.track_expr(BoolExpr::DlLe(c, a, rug::Rational::from(-10))).unwrap();
+        assert!(solver.propagate().is_ok());
+
+        // Level 1: decide l_ab, then probe l_bc.
+        assert!(solver.decide(l_ab));
+        assert!(solver.propagate().is_ok());
+
+        let implied = solver.probe_implied(&[l_bc]).expect("probe at level 1 should stay at level 1").expect("l_ab ∧ l_bc is consistent");
+        assert!(implied.contains(&!l_ca), "l_ab ∧ l_bc must deduce !l_ca");
+        assert_eq!(solver.decision_level(), 1);
+        assert_eq!(solver.get_lit_val(l_bc), None);
+        assert_eq!(solver.get_lit_val(l_ca), None);
+
+        // Backtrack to level 0: retracting l_ab must leave `l_bc ∧ l_ca` satisfiable.
+        // This fails if the learnt explanation clause wrongly omitted `!l_ab`.
+        solver.cancel_until(0);
+        assert!(solver.decide(l_bc));
+        assert!(solver.propagate().is_ok());
+        assert!(solver.decide(l_ca));
+        assert!(solver.propagate().is_ok(), "l_bc ∧ l_ca must remain SAT once l_ab is retracted");
+    }
 }
