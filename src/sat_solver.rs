@@ -220,7 +220,12 @@ impl SatSolver {
         Ok(())
     }
 
+    pub(super) fn last_conflict_vars(&self) -> &[BoolVar] {
+        &self.analyze_toclear
+    }
+
     pub(super) fn analyze_conflict(&mut self, confl_lits: &[Lit]) -> Conflict {
+        self.analyze_toclear.clear();
         let floor = self.floor_level();
         let conflict_level = confl_lits.iter().filter_map(|l| self.level(l.var())).max().unwrap_or(0);
         if conflict_level <= floor {
@@ -232,8 +237,6 @@ impl SatSolver {
         let mut learnt = vec![Lit::new(BoolVar(0), false)];
         let mut index = self.trail.len();
         let mut confl = 0;
-
-        self.analyze_toclear.clear();
 
         loop {
             if p_lit.is_some() && self.clauses[confl].learnt && self.clauses[confl].lbd > 2 {

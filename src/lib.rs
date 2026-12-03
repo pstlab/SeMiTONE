@@ -1267,6 +1267,12 @@ impl SeMiTONE {
         Ok(())
     }
 
+    /// Returns all Boolean variables involved in the most recent conflict analysis
+    /// (learned clause literals plus resolved pivot variables, for VSIDS bumping).
+    pub fn last_conflict_vars(&self) -> &[BoolVar] {
+        self.sat_solver.last_conflict_vars()
+    }
+
     /// Probes the current branch with a set of assumptions.
     pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
         self.probe_implied(assumptions).map(|opt| opt.is_some())
