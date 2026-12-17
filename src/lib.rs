@@ -1273,9 +1273,127 @@ impl SeMiTONE {
         self.sat_solver.last_conflict_vars()
     }
 
-    /// Probes the current branch with a set of assumptions.
+    /// Handles a conflict discovered during probing by backtracking and learning
+    /// the asserting clause (and any cascading conflicts), returning `Err` if the
+    /// conflict forces backtracking below `init_level` or at level 0.
+    fn recover_probe_conflict(&mut self, init_level: usize, mut bt_level: usize, mut lemma: Vec<Lit>) -> Result<(), (usize, Vec<Lit>)> {
+        loop {
+            if self.decision_level() == 0 || bt_level < init_level {
+                return Err((bt_level, lemma));
+            }
+            self.cancel_until(bt_level);
+            match self.add_learnt_clause(lemma) {
+                Ok(()) => return Ok(()),
+                Err((next_bt, next_lemma)) => {
+                    bt_level = next_bt;
+                    lemma = next_lemma;
+                }
+            }
+        }
+    }
+
+    /// Probes the current branch for consistency under `assumptions` using
+    /// SAT and theory propagation only (without extracting transitive theory
+    /// implications).
+    ///
+    /// Returns:
+    /// - `Ok(true)` if consistent,
+    /// - `Ok(false)` if inconsistent with the current branch,
+    /// - `Err((bt_level, lemma))` if a conflict forces backtracking below the entry level.
     pub fn probe(&mut self, assumptions: &[Lit]) -> Result<bool, (usize, Vec<Lit>)> {
-        self.probe_implied(assumptions).map(|opt| opt.is_some())
+        let init_level = self.decision_level();
+
+        'probe_loop: loop {
+            if let Err((bt_level, lemma)) = self.propagate() {
+                self.recover_probe_conflict(init_level, bt_level, lemma)?;
+                continue 'probe_loop;
+            }
+
+            for &lit in assumptions {
+                match self.get_lit_val(lit) {
+                    Some(true) => continue,
+                    Some(false) => {
+                        if self.decision_level() > init_level {
+                            self.cancel_until(init_level);
+                        }
+                        return Ok(false);
+                    }
+                    None => {
+                        self.decide(lit);
+                        continue 'probe_loop;
+                    }
+                }
+            }
+
+            if self.decision_level() > init_level {
+                self.cancel_until(init_level);
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Probes the current branch with `assumptions`, extracting transitive LRA/DL
+    /// theory implications.
+    ///
+    /// Returns:
+    /// - `Ok(Some(implied))` if consistent, where `implied` lists all literals assigned
+    ///   above the entry decision level (i.e. consequences of `assumptions`),
+    /// - `Ok(None)` if inconsistent with the current branch,
+    /// - `Err((bt_level, lemma))` if a conflict forces backtracking below the entry level.
+    pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
+        let init_level = self.decision_level();
+        let mut dl_cursor = self.dl_theory.history_len();
+        let mut lra_cursor = self.lra_theory.bound_trail_len();
+        let mut theory_deduced: FxHashSet<Lit> = FxHashSet::default();
+
+        'probe_loop: loop {
+            if let Err((bt_level, lemma)) = self.propagate() {
+                self.recover_probe_conflict(init_level, bt_level, lemma)?;
+                theory_deduced.clear();
+                dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
+                continue 'probe_loop;
+            }
+
+            for &lit in assumptions {
+                match self.get_lit_val(lit) {
+                    Some(true) => continue,
+                    Some(false) => {
+                        if self.decision_level() > init_level {
+                            self.cancel_until(init_level);
+                        }
+                        return Ok(None);
+                    }
+                    None => {
+                        self.decide(lit);
+                        continue 'probe_loop;
+                    }
+                }
+            }
+
+            // All assumptions hold and are propagated: enqueue LRA/DL theory implications via learnt clauses.
+            let deduced_clauses = self.collect_probe_theory_implications(&mut dl_cursor, &mut lra_cursor, &theory_deduced);
+            if !deduced_clauses.is_empty() {
+                for clause in deduced_clauses {
+                    let implied_lit = clause[0];
+                    if self.get_lit_val(implied_lit) == Some(true) {
+                        continue;
+                    }
+                    theory_deduced.insert(implied_lit);
+                    if let Err((bt_level, lemma)) = self.add_learnt_clause(clause) {
+                        self.recover_probe_conflict(init_level, bt_level, lemma)?;
+                        theory_deduced.clear();
+                        dl_cursor = dl_cursor.min(self.dl_theory.history_len());
+                        lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
+                        continue 'probe_loop;
+                    }
+                }
+                continue 'probe_loop;
+            }
+
+            let implied = if self.decision_level() > init_level { self.cancel_until(init_level) } else { Vec::new() };
+            return Ok(Some(implied));
+        }
     }
 
     /// Builds an asserting theory-explanation clause `[implied, !a_1, ..., !a_k]`,
@@ -1395,97 +1513,6 @@ impl SeMiTONE {
         }
 
         clauses
-    }
-
-    /// Probes the current branch with `assumptions`.
-    ///
-    /// Returns:
-    /// - `Ok(Some(implied))` if consistent, where `implied` lists all literals assigned
-    ///   above the entry decision level (i.e. consequences of `assumptions`),
-    /// - `Ok(None)` if inconsistent with the current branch,
-    /// - `Err((bt_level, lemma))` if a conflict forces backtracking below the entry level.
-    pub fn probe_implied(&mut self, assumptions: &[Lit]) -> Result<Option<Vec<Lit>>, (usize, Vec<Lit>)> {
-        let init_level = self.decision_level();
-        let mut dl_cursor = self.dl_theory.history_len();
-        let mut lra_cursor = self.lra_theory.bound_trail_len();
-        let mut theory_deduced: FxHashSet<Lit> = FxHashSet::default();
-
-        'probe_loop: loop {
-            if let Err((bt_level, lemma)) = self.propagate() {
-                if self.decision_level() == 0 || bt_level < init_level {
-                    return Err((bt_level, lemma));
-                }
-                self.cancel_until(bt_level);
-                theory_deduced.clear();
-                dl_cursor = dl_cursor.min(self.dl_theory.history_len());
-                lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
-
-                let mut cur_lemma = lemma;
-                while let Err((next_bt, next_lemma)) = self.add_learnt_clause(cur_lemma) {
-                    if self.decision_level() == 0 || next_bt < init_level {
-                        return Err((next_bt, next_lemma));
-                    }
-                    self.cancel_until(next_bt);
-                    dl_cursor = dl_cursor.min(self.dl_theory.history_len());
-                    lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
-                    cur_lemma = next_lemma;
-                }
-                continue 'probe_loop;
-            }
-
-            for &lit in assumptions {
-                match self.get_lit_val(lit) {
-                    Some(true) => continue,
-                    Some(false) => {
-                        if self.decision_level() > init_level {
-                            self.cancel_until(init_level);
-                        }
-                        return Ok(None);
-                    }
-                    None => {
-                        self.decide(lit);
-                        continue 'probe_loop;
-                    }
-                }
-            }
-
-            // All assumptions hold and are propagated: enqueue LRA/DL theory implications via learnt clauses.
-            let deduced_clauses = self.collect_probe_theory_implications(&mut dl_cursor, &mut lra_cursor, &theory_deduced);
-            if !deduced_clauses.is_empty() {
-                for clause in deduced_clauses {
-                    let implied_lit = clause[0];
-                    if self.get_lit_val(implied_lit) == Some(true) {
-                        continue;
-                    }
-                    theory_deduced.insert(implied_lit);
-                    if let Err((bt_level, lemma)) = self.add_learnt_clause(clause) {
-                        if self.decision_level() == 0 || bt_level < init_level {
-                            return Err((bt_level, lemma));
-                        }
-                        self.cancel_until(bt_level);
-                        theory_deduced.clear();
-                        dl_cursor = dl_cursor.min(self.dl_theory.history_len());
-                        lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
-
-                        let mut cur_lemma = lemma;
-                        while let Err((next_bt, next_lemma)) = self.add_learnt_clause(cur_lemma) {
-                            if self.decision_level() == 0 || next_bt < init_level {
-                                return Err((next_bt, next_lemma));
-                            }
-                            self.cancel_until(next_bt);
-                            dl_cursor = dl_cursor.min(self.dl_theory.history_len());
-                            lra_cursor = lra_cursor.min(self.lra_theory.bound_trail_len());
-                            cur_lemma = next_lemma;
-                        }
-                        continue 'probe_loop;
-                    }
-                }
-                continue 'probe_loop;
-            }
-
-            let implied = if self.decision_level() > init_level { self.cancel_until(init_level) } else { Vec::new() };
-            return Ok(Some(implied));
-        }
     }
 
     /// Returns the decision level at which the literal was assigned, if any.
