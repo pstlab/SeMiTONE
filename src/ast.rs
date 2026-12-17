@@ -530,6 +530,8 @@ fn push_negations(expr: &BoolExpr) -> BoolExpr {
 
 fn push_inverted(expr: &BoolExpr) -> BoolExpr {
     match expr {
+        BoolExpr::True => BoolExpr::False,
+        BoolExpr::False => BoolExpr::True,
         // Double negation elimination: Not(Not(x)) => x
         BoolExpr::Not(inner) => push_negations(inner),
 
