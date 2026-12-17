@@ -1,6 +1,6 @@
 [package]
 name = "semitone"
-version = "0.0.59"
+version = "0.0.60"
 authors = ["Riccardo De Benedictis"]
 edition = "2024"
 description = "SeMiTONE is a Satisfiability Modulo TheOries NEtwork, allowing the creation of variables and constraints in different underlying theories."
@@ -19,7 +19,6 @@ required-features = ["parser"]
 
 [features]
 default = []
-dl = []
 profiling = []
 serde = ["dep:serde"]
 solver = []
@@ -32,16 +31,16 @@ parser = [
 
 [dependencies]
 rug = "1.30.0"
-rustc-hash = "2.1.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
+rustc-hash = "2.1.5"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
 smt2parser = { version = "0.6.1", optional = true }
-num-traits = { version = "0.2.15", optional = true }
+num-traits = { version = "0.2.19", optional = true }
 
 [dev-dependencies]
 criterion = "0.8.2"
-rand = "0.10.4"
+rand = "0.10.5"
 
 [[test]]
 name = "fuzz_tests"
