@@ -333,6 +333,7 @@ impl ops::Add for ArithExpr {
 
     fn add(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
+            (ArithExpr::Const(a), ArithExpr::Const(b)) => ArithExpr::Const(a + b),
             (ArithExpr::Add(mut left_vec), ArithExpr::Add(mut right_vec)) => {
                 left_vec.append(&mut right_vec);
                 ArithExpr::Add(left_vec)
@@ -379,6 +380,7 @@ impl ops::Mul for ArithExpr {
 
     fn mul(self, rhs: Self) -> Self::Output {
         match (self, rhs) {
+            (ArithExpr::Const(a), ArithExpr::Const(b)) => ArithExpr::Const(a * b),
             (ArithExpr::Mul(mut left_vec), ArithExpr::Mul(mut right_vec)) => {
                 left_vec.append(&mut right_vec);
                 ArithExpr::Mul(left_vec)
@@ -408,7 +410,13 @@ impl ops::Div for ArithExpr {
     type Output = Self;
 
     fn div(self, rhs: Self) -> Self::Output {
-        ArithExpr::Div(Box::new(self), Box::new(rhs))
+        match (self, rhs) {
+            (ArithExpr::Const(a), ArithExpr::Const(b)) => {
+                assert!(b != 0, "Division by zero detected in AST");
+                ArithExpr::Const(a / b)
+            }
+            (lhs, rhs) => ArithExpr::Div(Box::new(lhs), Box::new(rhs)),
+        }
     }
 }
 
@@ -424,7 +432,11 @@ impl ops::Neg for ArithExpr {
     type Output = Self;
 
     fn neg(self) -> Self {
-        ArithExpr::Neg(Box::new(self))
+        match self {
+            ArithExpr::Const(a) => ArithExpr::Const(-a),
+            ArithExpr::Neg(inner) => *inner,
+            expr => ArithExpr::Neg(Box::new(expr)),
+        }
     }
 }
 
